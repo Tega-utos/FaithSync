@@ -9,7 +9,6 @@ interface LogoProps {
   height?: number | string
   className?: string
   priority?: boolean
-  rounded?: boolean
 }
 
 export function Logo({
@@ -17,38 +16,29 @@ export function Logo({
   width,
   height = 36,
   className = '',
-  rounded = true,
 }: LogoProps) {
   const { resolvedTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
   useEffect(() => setMounted(true), [])
 
-  const numSize =
-    typeof size === 'number'
-      ? size
-      : typeof height === 'number'
-      ? height
-      : typeof width === 'number'
-      ? width
-      : 36
+  const computedHeight = size || height
+  const computedWidth = width || (typeof computedHeight === 'number' ? Math.round(computedHeight * 4.47) : undefined)
+
+  const hStyle = typeof computedHeight === 'number' ? `${computedHeight}px` : computedHeight
+  const wStyle = computedWidth ? (typeof computedWidth === 'number' ? `${computedWidth}px` : computedWidth) : 'auto'
 
   const isDark = mounted ? resolvedTheme === 'dark' : false
-  const iconSrc = isDark ? '/assets/app-icon-dark.png' : '/assets/app-icon-light.png'
 
   return (
-    <div
-      style={{ width: numSize, height: numSize }}
-      className={`relative inline-flex items-center justify-center shrink-0 select-none overflow-hidden ${
-        rounded ? 'rounded-2xl shadow-xs ring-1 ring-black/5 dark:ring-white/10' : ''
-      } ${className}`}
-    >
+    <div className={`inline-flex items-center select-none ${className}`}>
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
-        src={iconSrc}
+        src={isDark ? '/assets/logo-white.svg' : '/assets/drk_logo.svg'}
         alt="FaithSync"
-        width={numSize}
-        height={numSize}
-        className="w-full h-full object-cover transition-opacity duration-200"
+        width={computedWidth || 160}
+        height={typeof computedHeight === 'number' ? computedHeight : 36}
+        style={{ height: hStyle, width: wStyle }}
+        className="object-contain drop-shadow-2xs"
       />
     </div>
   )
