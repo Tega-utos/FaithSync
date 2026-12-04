@@ -30,8 +30,8 @@ export const metadata: Metadata = {
     title: "FaithSync",
   },
   icons: {
-    icon: "/assets/logo.png",
-    apple: "/assets/logo.png",
+    icon: "/assets/fs-icon-192.png",
+    apple: "/assets/fs-apple-touch-icon.png",
   },
 };
 
