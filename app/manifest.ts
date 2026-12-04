@@ -12,19 +12,19 @@ export default function manifest(): MetadataRoute.Manifest {
     orientation: 'portrait',
     icons: [
       {
-        src: '/assets/app-icon-dark.png',
+        src: '/assets/logo.png',
         sizes: '192x192',
         type: 'image/png',
         purpose: 'maskable',
       },
       {
-        src: '/assets/app-icon-dark.png',
+        src: '/assets/logo.png',
         sizes: '512x512',
         type: 'image/png',
         purpose: 'any',
       },
       {
-        src: '/assets/app-icon-light.png',
+        src: '/assets/logo.png',
         sizes: '512x512',
         type: 'image/png',
         purpose: 'any',

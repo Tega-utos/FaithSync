@@ -1,7 +1,6 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
-import { useTheme } from 'next-themes'
+import React from 'react'
 
 interface LogoProps {
   size?: number | string
@@ -11,36 +10,25 @@ interface LogoProps {
   priority?: boolean
 }
 
-export function Logo({
-  size,
-  width,
-  height = 36,
-  className = '',
-}: LogoProps) {
-  const { resolvedTheme } = useTheme()
-  const [mounted, setMounted] = useState(false)
-  useEffect(() => setMounted(true), [])
-
-  const computedHeight = size || height
-  const computedWidth = width || (typeof computedHeight === 'number' ? Math.round(computedHeight * 4.47) : undefined)
-
-  const hStyle = typeof computedHeight === 'number' ? `${computedHeight}px` : computedHeight
-  const wStyle = computedWidth ? (typeof computedWidth === 'number' ? `${computedWidth}px` : computedWidth) : 'auto'
-
-  const isDark = mounted ? resolvedTheme === 'dark' : false
+/**
+ * FaithSync written wordmark.
+ * "Faith" uses the primary text color (adapts to light/dark mode),
+ * "Sync" uses the brand gold (#FBBF24).
+ */
+export function Logo({ size, height = 36, className = '' }: LogoProps) {
+  const h = typeof (size ?? height) === 'number' ? (size ?? height) as number : 36
+  // Font size scaled so the wordmark visually matches the previous logo heights
+  const fontSize = Math.round(h * 0.78)
 
   return (
-    <div className={`inline-flex items-center select-none ${className}`}>
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
-        src={isDark ? '/assets/logo-white.svg' : '/assets/drk_logo.svg'}
-        alt="FaithSync"
-        width={computedWidth || 160}
-        height={typeof computedHeight === 'number' ? computedHeight : 36}
-        style={{ height: hStyle, width: wStyle }}
-        className="object-contain drop-shadow-2xs"
-      />
-    </div>
+    <span
+      aria-label="FaithSync"
+      style={{ fontSize, lineHeight: 1 }}
+      className={`inline-flex items-baseline select-none font-black tracking-tight ${className}`}
+    >
+      <span className="text-text-primary">Faith</span>
+      <span className="text-[#FBBF24]">Sync</span>
+    </span>
   )
 }
 
