@@ -35,12 +35,22 @@ export interface BuddyConnectionItem {
 
 export interface BuddyChatMessage {
   id: string
+  chat_id?: string | null
   sender_id: string
+  recipient_id?: string | null
   sender_name?: string
   sender_initial?: string
   content: string
   created_at: string
-  message_type?: 'text' | 'clockin_invite' | 'nudge' | 'prayer_request'
+  message_type?:
+    | 'text'
+    | 'clockin_invite'
+    | 'nudge'
+    | 'verse_share'
+    | 'scripture'
+    | 'image'
+    | 'system'
+    | 'prayer_request'
   meta?: {
     discipline?: 'prayer' | 'study'
     durationMins?: number
@@ -48,6 +58,12 @@ export interface BuddyChatMessage {
     startedAt?: string
     scheduledAt?: string
     isScheduled?: boolean
+    imageUrl?: string
+    verseReference?: string
+    verseText?: string
+    versionId?: string
+    senderName?: string
+    [key: string]: any
   }
 }
 
@@ -583,16 +599,96 @@ export async function fetchBuddyMessages(buddyId: string, currentUserId: string)
   return []
 }
 
+// Registry of active, subscribed Realtime channels keyed by sorted buddy pair
+const activeBuddyChannels = new Map<string, any>()
+
+function getBuddyPairKey(userA: string, userB: string): string {
+  return [userA, userB].sort().join('_')
+}
+
+async function resolveClientBuddyChatId(
+  supabase: ReturnType<typeof createClient>,
+  currentUserId: string,
+  buddyId: string
+): Promise<string> {
+  const { data: connections, error: connError } = await (supabase.from('buddies') as any)
+    .select('id, status')
+    .or(
+      `and(user_id.eq.${currentUserId},buddy_id.eq.${buddyId}),and(user_id.eq.${buddyId},buddy_id.eq.${currentUserId})`
+    )
+
+  if (connError) {
+    throw new Error(connError.message || 'Failed to verify buddy connection.')
+  }
+
+  const connection = (connections || []).find((c: any) => c.status === 'accepted')
+  if (!connection) {
+    throw new Error('You can only message accepted accountability buddies or active Square connections.')
+  }
+
+  const { data: existingChat } = await (supabase.from('buddy_chats') as any)
+    .select('id')
+    .eq('buddy_connection_id', connection.id)
+    .maybeSingle()
+
+  if (existingChat?.id) return existingChat.id
+
+  const { data: createdChat, error: createErr } = await (supabase.from('buddy_chats') as any)
+    .insert({ buddy_connection_id: connection.id })
+    .select('id')
+    .single()
+
+  if (createdChat?.id) return createdChat.id
+
+  const { data: retryChat } = await (supabase.from('buddy_chats') as any)
+    .select('id')
+    .eq('buddy_connection_id', connection.id)
+    .maybeSingle()
+
+  if (retryChat?.id) return retryChat.id
+
+  throw new Error(createErr?.message || 'Failed to initialize buddy chat room.')
+}
+
+function appendMessageToLocalCache(buddyId: string, msg: BuddyChatMessage) {
+  if (typeof window === 'undefined') return
+  const cacheKey = `faithsync_buddy_msgs_${buddyId}`
+  try {
+    const cached = JSON.parse(localStorage.getItem(cacheKey) || '[]')
+    const updated = [...cached.filter((m: any) => m.id !== msg.id), msg]
+    localStorage.setItem(cacheKey, JSON.stringify(updated))
+  } catch (_) {}
+}
+
+export function broadcastBuddyMessage(
+  buddyId: string,
+  currentUserId: string,
+  message: BuddyChatMessage
+) {
+  try {
+    const pairKey = getBuddyPairKey(currentUserId, buddyId)
+    const channel = activeBuddyChannels.get(pairKey)
+    if (channel) {
+      channel.send({
+        type: 'broadcast',
+        event: 'new_message',
+        payload: { message },
+      })
+    }
+  } catch (_) {}
+}
+
 export async function sendBuddyMessage(
   buddyId: string,
   currentUserId: string,
   content: string,
   messageType: string = 'text',
   meta?: any
-): Promise<BuddyChatMessage | null> {
-  const cacheKey = `faithsync_buddy_msgs_${buddyId}`
+): Promise<BuddyChatMessage> {
   const supabase = createClient()
-  const { data: { session } } = await supabase.auth.getSession()
+  const {
+    data: { session },
+  } = await supabase.auth.getSession()
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (session?.access_token) {
@@ -600,6 +696,8 @@ export async function sendBuddyMessage(
   }
 
   let finalMsg: BuddyChatMessage | null = null
+  let apiErrorMessage: string | null = null
+  let shouldFallbackToClient = false
 
   // 1. Try server API route first for authenticated server-side insertion & notification dispatch
   try {
@@ -613,81 +711,131 @@ export async function sendBuddyMessage(
         meta,
       }),
     })
-    const data = await res.json()
+    const data = await res.json().catch(() => ({}))
     if (res.ok && data.message) {
       finalMsg = {
         id: data.message.id,
+        chat_id: data.message.chat_id,
         sender_id: data.message.sender_id,
+        recipient_id: data.message.recipient_id,
         content: data.message.content,
         message_type: data.message.message_type as any,
         meta: data.message.meta,
         created_at: data.message.created_at,
       }
+    } else if (res.status >= 400 && res.status < 500) {
+      // Explicit validation, permission, or rate-limit error — surface directly without bypassing
+      throw new Error(data.error || 'Unable to send message.')
+    } else {
+      apiErrorMessage = data.error || `Server error (${res.status})`
+      shouldFallbackToClient = true
     }
-  } catch (apiErr) {
-    console.warn('Send buddy message API route note:', apiErr)
+  } catch (apiErr: any) {
+    if (apiErr instanceof Error && !shouldFallbackToClient && apiErr.message !== 'Failed to fetch') {
+      // Re-throw explicit 4xx errors immediately
+      if (!apiErr.message.includes('fetch')) {
+        throw apiErr
+      }
+    }
+    apiErrorMessage = apiErr?.message || 'Network error while sending message'
+    shouldFallbackToClient = true
   }
 
-  // 2. Direct client fallback insert if API wasn't available
-  if (!finalMsg) {
+  // 2. Direct client fallback insert (populates BOTH chat_id and recipient_id)
+  if (!finalMsg && shouldFallbackToClient) {
     try {
-      const { data: newMsg, error } = await (supabase
-        .from('messages') as any)
+      const chatId = await resolveClientBuddyChatId(supabase, currentUserId, buddyId)
+      const { data: newMsg, error } = await (supabase.from('messages') as any)
         .insert({
+          chat_id: chatId,
           sender_id: currentUserId,
           recipient_id: buddyId,
           content: content.trim(),
           message_type: messageType,
-          meta: meta || null,
+          meta: meta || {},
           created_at: new Date().toISOString(),
         })
-        .select('*')
+        .select('id, chat_id, sender_id, recipient_id, content, message_type, meta, created_at')
         .single()
 
-      if (!error && newMsg) {
-        finalMsg = {
-          id: newMsg.id,
-          sender_id: newMsg.sender_id,
-          content: newMsg.content,
-          message_type: newMsg.message_type as any,
-          meta: (newMsg as any).meta,
-          created_at: newMsg.created_at,
-        }
+      if (error || !newMsg) {
+        throw new Error(error?.message || apiErrorMessage || 'Failed to save message.')
       }
-    } catch (clientErr) {
-      console.error('Client message insert exception:', clientErr)
+
+      finalMsg = {
+        id: newMsg.id,
+        chat_id: newMsg.chat_id,
+        sender_id: newMsg.sender_id,
+        recipient_id: newMsg.recipient_id,
+        content: newMsg.content,
+        message_type: newMsg.message_type as any,
+        meta: newMsg.meta,
+        created_at: newMsg.created_at,
+      }
+    } catch (clientErr: any) {
+      console.error('Client message insert failed:', clientErr)
+      throw new Error(clientErr?.message || apiErrorMessage || 'Failed to send message.')
     }
   }
 
-  if (finalMsg) {
-    // Update local cache
-    if (typeof window !== 'undefined') {
-      try {
-        const cached = JSON.parse(localStorage.getItem(cacheKey) || '[]')
-        const updated = [...cached.filter((m: any) => m.id !== finalMsg!.id), finalMsg]
-        localStorage.setItem(cacheKey, JSON.stringify(updated))
-      } catch (_) {}
-    }
-
-    // Broadcast instant real-time websocket event across clients
-    try {
-      const pairKey = [currentUserId, buddyId].sort().join('_')
-      const channel = supabase.channel(`buddy_chat_${pairKey}`)
-      channel.send({
-        type: 'broadcast',
-        event: 'new_message',
-        payload: { message: finalMsg },
-      })
-    } catch (_) {}
-
-    return finalMsg
+  if (!finalMsg) {
+    throw new Error(apiErrorMessage || 'Failed to send message.')
   }
 
-  return null
+  appendMessageToLocalCache(buddyId, finalMsg)
+  broadcastBuddyMessage(buddyId, currentUserId, finalMsg)
+
+  return finalMsg
 }
 
 /**
- * Full CRUD real-time subscription scoped to buddy pair with dual-channel fallback
+ * Send a persistent accountability nudge through the real chat pipeline
+ */
+export async function sendBuddyNudge(
+  buddyId: string,
+  currentUserId: string,
+  content?: string
+): Promise<BuddyChatMessage> {
+  const supabase = createClient()
+  const {
+    data: { session },
+  } = await supabase.auth.getSession()
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (session?.access_token) {
+    headers['Authorization'] = `Bearer ${session.access_token}`
+  }
+
+  const res = await fetch('/api/buddy/nudge', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ buddyId, content }),
+  })
+
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok || !data.message) {
+    throw new Error(data.error || 'Failed to send nudge.')
+  }
+
+  const savedMsg: BuddyChatMessage = {
+    id: data.message.id,
+    chat_id: data.message.chat_id,
+    sender_id: data.message.sender_id,
+    recipient_id: data.message.recipient_id,
+    content: data.message.content,
+    message_type: data.message.message_type as any,
+    meta: data.message.meta,
+    created_at: data.message.created_at,
+  }
+
+  appendMessageToLocalCache(buddyId, savedMsg)
+  broadcastBuddyMessage(buddyId, currentUserId, savedMsg)
+
+  return savedMsg
+}
+
+/**
+ * Full CRUD real-time subscription scoped to buddy pair with active channel reuse
  */
 export function subscribeToBuddyMessages(
   buddyId: string,
@@ -695,7 +843,7 @@ export function subscribeToBuddyMessages(
   onChange: (payload?: any) => void
 ): () => void {
   const supabase = createClient()
-  const pairKey = [currentUserId, buddyId].sort().join('_')
+  const pairKey = getBuddyPairKey(currentUserId, buddyId)
   const channel = supabase
     .channel(`buddy_chat_${pairKey}`)
     .on(
@@ -725,15 +873,24 @@ export function subscribeToBuddyMessages(
     .on('broadcast', { event: 'live_clockin_end' }, (payload) => {
       onChange(payload)
     })
-    .subscribe()
+    .subscribe((status) => {
+      if (status === 'SUBSCRIBED') {
+        activeBuddyChannels.set(pairKey, channel)
+      }
+    })
+
+  activeBuddyChannels.set(pairKey, channel)
 
   return () => {
+    if (activeBuddyChannels.get(pairKey) === channel) {
+      activeBuddyChannels.delete(pairKey)
+    }
     supabase.removeChannel(channel)
   }
 }
 
 /**
- * Broadcast live clock-in session state across pair
+ * Broadcast live clock-in session state across pair over active subscribed channel
  */
 export function broadcastBuddyLiveState(
   buddyId: string,
@@ -742,14 +899,15 @@ export function broadcastBuddyLiveState(
   sessionData?: any
 ) {
   try {
-    const supabase = createClient()
-    const pairKey = [currentUserId, buddyId].sort().join('_')
-    const channel = supabase.channel(`buddy_chat_${pairKey}`)
-    channel.send({
-      type: 'broadcast',
-      event: action === 'start' ? 'live_clockin_start' : 'live_clockin_end',
-      payload: { ...sessionData, senderId: currentUserId, timestamp: Date.now() },
-    })
+    const pairKey = getBuddyPairKey(currentUserId, buddyId)
+    const channel = activeBuddyChannels.get(pairKey)
+    if (channel) {
+      channel.send({
+        type: 'broadcast',
+        event: action === 'start' ? 'live_clockin_start' : 'live_clockin_end',
+        payload: { ...sessionData, senderId: currentUserId, timestamp: Date.now() },
+      })
+    }
   } catch (_) {}
 }
 

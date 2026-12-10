@@ -52,6 +52,7 @@ import {
 import {
   fetchBuddyMessages,
   sendBuddyMessage,
+  sendBuddyNudge,
   subscribeToBuddyMessages,
   broadcastBuddyLiveState,
 } from '@/features/buddies/services/buddyService'
@@ -67,9 +68,11 @@ const DASH_ARRAY = 565.48
 
 interface ChatMessage {
   id: string
+  chat_id?: string | null
   sender_id: string
+  recipient_id?: string | null
   content: string
-  message_type: 'text' | 'clockin_invite' | 'nudge' | 'system' | 'image' | 'scripture'
+  message_type: 'text' | 'clockin_invite' | 'nudge' | 'verse_share' | 'system' | 'image' | 'scripture'
   meta?: {
     discipline?: 'prayer' | 'study'
     durationMins?: number
@@ -77,8 +80,20 @@ interface ChatMessage {
     scheduledAt?: string
     isScheduled?: boolean
     startedAt?: string
+    imageUrl?: string
+    verseReference?: string
+    verseText?: string
+    versionId?: string
+    senderName?: string
   }
   created_at: string
+}
+
+function mergeServerMessages(prev: ChatMessage[], fresh: ChatMessage[]): ChatMessage[] {
+  const freshIds = new Set(fresh.map((m) => m.id))
+  const inFlightOptimistic = prev.filter((m) => m.id.startsWith('temp-') && !freshIds.has(m.id))
+  if (inFlightOptimistic.length === 0) return fresh
+  return [...fresh, ...inFlightOptimistic]
 }
 
 export default function BuddyChatPage() {
@@ -456,10 +471,16 @@ export default function BuddyChatPage() {
       } else if (payload?.event === 'live_clockin_end' && payload?.payload?.senderId === buddyId) {
         setToastMessage(`${buddyName} ended the live session.`)
         setTimeout(() => setToastMessage(null), 3000)
+      } else if (payload?.event === 'new_message' && payload?.payload?.message) {
+        const incoming = payload.payload.message as ChatMessage
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === incoming.id)) return prev
+          return [...prev, incoming]
+        })
       }
 
       const updated = await fetchBuddyMessages(buddyId, currentUser.id)
-      setMessages(updated as any)
+      setMessages((prev) => mergeServerMessages(prev, updated as any))
     })
 
     return () => {
@@ -467,7 +488,7 @@ export default function BuddyChatPage() {
     }
   }, [buddyId, currentUser, buddyName])
 
-  // Smart 3-second active polling fallback for 100% message delivery and state sync
+  // Smart 3-second active polling fallback (preserves in-flight optimistic messages)
   useEffect(() => {
     if (!buddyId || !currentUser) return
 
@@ -476,8 +497,12 @@ export default function BuddyChatPage() {
         const fresh = await fetchBuddyMessages(buddyId, currentUser.id)
         if (fresh && Array.isArray(fresh)) {
           setMessages((prev) => {
-            if (fresh.length !== prev.length || (fresh.length > 0 && fresh[fresh.length - 1]?.id !== prev[prev.length - 1]?.id)) {
-              return fresh as any
+            const merged = mergeServerMessages(prev, fresh as any)
+            if (
+              merged.length !== prev.length ||
+              (merged.length > 0 && merged[merged.length - 1]?.id !== prev[prev.length - 1]?.id)
+            ) {
+              return merged
             }
             return prev
           })
@@ -599,28 +624,13 @@ export default function BuddyChatPage() {
 
     try {
       const sent = await sendBuddyMessage(buddyId, currentUser.id, text, 'text')
-      if (sent) {
-        setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
-      }
-
-      // Dispatch Web Push Notification to Buddy
-      fetch('/api/notifications/push', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'send',
-          targetUserId: buddyId,
-          type: 'chat_message',
-          title: currentUser?.user_metadata?.full_name || 'Accountability Buddy',
-          message: text,
-          url: `/buddy-chat/${currentUser.id}`,
-        }),
-      }).catch(() => {})
-    } catch (err) {
+      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+    } catch (err: any) {
       console.error('Send message error:', err)
       setMessages((prev) => prev.filter((m) => m.id !== tempId))
-      setToastMessage('Failed to send message. Please check connection.')
-      setTimeout(() => setToastMessage(null), 3000)
+      setInputContent((curr) => (curr ? curr : text))
+      setToastMessage(err?.message || 'Failed to send message. Please try again.')
+      setTimeout(() => setToastMessage(null), 3500)
     }
   }
 
@@ -663,27 +673,12 @@ export default function BuddyChatPage() {
 
     try {
       const sent = await sendBuddyMessage(buddyId, currentUser.id, '📷 Image', 'image', { imageUrl: imgData })
-      if (sent) {
-        setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
-      }
-
-      // Dispatch Web Push Notification for Image
-      fetch('/api/notifications/push', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'send',
-          targetUserId: buddyId,
-          type: 'chat_message',
-          title: currentUser?.user_metadata?.full_name || 'Accountability Buddy',
-          message: 'Sent a picture 📷',
-          url: `/buddy-chat/${currentUser.id}`,
-        }),
-      }).catch(() => {})
-    } catch (err) {
+      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+    } catch (err: any) {
       console.error('Send image error:', err)
-      setToastMessage('Failed to send image')
-      setTimeout(() => setToastMessage(null), 3000)
+      setMessages((prev) => prev.filter((m) => m.id !== tempId))
+      setToastMessage(err?.message || 'Failed to send image')
+      setTimeout(() => setToastMessage(null), 3500)
     } finally {
       setIsUploadingImage(false)
     }
@@ -735,27 +730,12 @@ export default function BuddyChatPage() {
           versionId: selection.versionId || 'web',
         }
       )
-      if (sent) {
-        setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
-      }
-
-      fetch('/api/notifications/push', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'send',
-          targetUserId: buddyId,
-          type: 'chat_message',
-          title: currentUser?.user_metadata?.full_name || 'Accountability Buddy',
-          message: `Shared scripture: ${selection.reference} 📖`,
-          url: `/buddy-chat/${currentUser.id}`,
-        }),
-      }).catch(() => {})
-    } catch (err) {
+      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+    } catch (err: any) {
       console.error('Send scripture error:', err)
       setMessages((prev) => prev.filter((m) => m.id !== tempId))
-      setToastMessage('Failed to share scripture')
-      setTimeout(() => setToastMessage(null), 3000)
+      setToastMessage(err?.message || 'Failed to share scripture')
+      setTimeout(() => setToastMessage(null), 3500)
     }
   }
 
@@ -840,29 +820,16 @@ export default function BuddyChatPage() {
 
     try {
       const sent = await sendBuddyMessage(buddyId, currentUser.id, contentText, 'clockin_invite', metaObj)
-      if (sent) {
-        setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
-      }
+      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
 
       if (!isScheduleEnabled) {
         broadcastBuddyLiveState(buddyId, currentUser.id, 'start', metaObj)
       }
-
-      // Dispatch Web Push Notification to Buddy
-      fetch('/api/notifications/push', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'send',
-          targetUserId: buddyId,
-          type: 'clockin_invite',
-          title: `Clock-In ${isScheduleEnabled ? 'Scheduled' : 'Invite'} from ${currentUser?.user_metadata?.full_name || 'Your Buddy'}`,
-          message: `${isScheduleEnabled ? 'Scheduled for tomorrow 6:00 AM' : 'Join now'}: ${totalDuration} min ${inviteDiscipline}`,
-          url: `/buddy-chat/${currentUser?.id || 'partner'}`,
-        }),
-      }).catch(() => {})
-    } catch (err) {
-      console.log('Send invite note:', err)
+    } catch (err: any) {
+      console.error('Send invite error:', err)
+      setMessages((prev) => prev.filter((m) => m.id !== tempId))
+      setToastMessage(err?.message || 'Failed to send Clock-In invite.')
+      setTimeout(() => setToastMessage(null), 3500)
     }
   }
 
@@ -872,12 +839,23 @@ export default function BuddyChatPage() {
 
     const contentText = `Sent an invitation for a 15 min Prayer session!`
     const metaObj = {
-      discipline: 'prayer',
+      discipline: 'prayer' as const,
       durationMins: 15,
       focusText: 'Daily accountability prayer together',
       startedAt: new Date().toISOString(),
       timelineSegments: [],
     }
+
+    const tempId = `temp-instant-${Date.now()}`
+    const optMsg: ChatMessage = {
+      id: tempId,
+      sender_id: currentUser.id,
+      content: contentText,
+      message_type: 'clockin_invite',
+      meta: metaObj,
+      created_at: new Date().toISOString(),
+    }
+    setMessages((prev) => [...prev, optMsg])
 
     setLiveDiscipline('prayer')
     setLiveTargetMins(15)
@@ -887,30 +865,18 @@ export default function BuddyChatPage() {
     setIsLiveOverlayOpen(true)
     playChime()
 
-    broadcastBuddyLiveState(buddyId, currentUser.id, 'start', metaObj)
-
-    const sent = await sendBuddyMessage(buddyId, currentUser.id, contentText, 'clockin_invite', metaObj)
-    if (sent) {
-      setMessages((prev) => [...prev, sent as any])
-    }
-
-    setToastMessage(`Live clock-in started with ${buddyName}! ⏱️`)
-    setTimeout(() => setToastMessage(null), 3000)
-
     try {
-      await fetch('/api/notifications/push', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'send',
-          targetUserId: buddyId,
-          type: 'clockin_invite',
-          title: `Clock-In Invite from ${currentUser?.user_metadata?.full_name || 'Your Buddy'}`,
-          message: `Join a 15 min prayer session!`,
-          url: `/buddy-chat/${currentUser?.id || 'partner'}`,
-        }),
-      })
-    } catch {}
+      const sent = await sendBuddyMessage(buddyId, currentUser.id, contentText, 'clockin_invite', metaObj)
+      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+      broadcastBuddyLiveState(buddyId, currentUser.id, 'start', metaObj)
+      setToastMessage(`Live clock-in started with ${buddyName}! ⏱️`)
+      setTimeout(() => setToastMessage(null), 3000)
+    } catch (err: any) {
+      console.error('Instant clock-in invite error:', err)
+      setMessages((prev) => prev.filter((m) => m.id !== tempId))
+      setToastMessage(err?.message || 'Failed to send Clock-In invite.')
+      setTimeout(() => setToastMessage(null), 3500)
+    }
   }
 
   // Join Active Session from Chat Bubble (Hostless Sync)
@@ -989,9 +955,10 @@ export default function BuddyChatPage() {
     }
   }, [joinLiveParam, loading, messages, currentUser])
 
-  // Send Nudge (Throttled for Square Connections)
+  // Send Nudge (Persisted via /api/buddy/nudge & Throttled for Square Connections)
   const handleSendNudge = async () => {
     setIsMenuOpen(false)
+    if (!currentUser) return
 
     if (isSquareConnection) {
       setToastMessage('Nudges are disabled for Square Connections to focus purely on prayer.')
@@ -999,36 +966,37 @@ export default function BuddyChatPage() {
       return
     }
 
-    const nudgeMsg: ChatMessage = {
-      id: `msg-${Date.now()}`,
-      sender_id: 'system',
-      content: 'You sent a nudge: Keep showing up 👋',
-      message_type: 'system',
+    const nudgeContent = 'Keep showing up in prayer & Scripture today!'
+    const tempId = `temp-nudge-${Date.now()}`
+    const optMsg: ChatMessage = {
+      id: tempId,
+      sender_id: currentUser.id,
+      recipient_id: buddyId,
+      content: nudgeContent,
+      message_type: 'nudge',
+      meta: {
+        senderName:
+          currentUser?.user_metadata?.full_name ||
+          currentUser?.user_metadata?.display_name ||
+          'You',
+        verseReference: 'Hebrews 12:1',
+        verseText: 'Let us run with endurance the race set before us.',
+      },
       created_at: new Date().toISOString(),
     }
-    setMessages((prev) => [...prev, nudgeMsg])
-    setToastMessage(`Nudge sent: Keep showing up 👋`)
-    setTimeout(() => setToastMessage(null), 3000)
+    setMessages((prev) => [...prev, optMsg])
 
     try {
-      await fetch('/api/buddy/nudge', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ buddyId }),
-      })
-      await fetch('/api/notifications/push', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'send',
-          targetUserId: buddyId,
-          type: 'nudge',
-          title: `${currentUser?.user_metadata?.full_name || 'Your Buddy'} sent you a nudge!`,
-          message: 'Keep showing up in prayer & study.',
-          url: `/buddy-chat/${currentUser?.id || 'partner'}`,
-        }),
-      })
-    } catch {}
+      const saved = await sendBuddyNudge(buddyId, currentUser.id, nudgeContent)
+      setMessages((prev) => prev.map((m) => (m.id === tempId ? (saved as any) : m)))
+      setToastMessage(`Nudge sent to ${buddyName} 👋`)
+      setTimeout(() => setToastMessage(null), 3000)
+    } catch (err: any) {
+      console.error('Send nudge error:', err)
+      setMessages((prev) => prev.filter((m) => m.id !== tempId))
+      setToastMessage(err?.message || 'Failed to send nudge. Please try again.')
+      setTimeout(() => setToastMessage(null), 3500)
+    }
   }
 
   // Remove Buddy Action
@@ -1504,7 +1472,45 @@ export default function BuddyChatPage() {
             )
           }
 
-          // Type 2: System Updates (Centralized Gray Text Blocks)
+          // Type 2: Accountability Nudge Card (Persisted for both buddies)
+          if (msg.message_type === 'nudge') {
+            const verseRef = msg.meta?.verseReference
+            const verseText = msg.meta?.verseText
+            const nudgeHeading = isMe ? `You nudged ${buddyName}` : `${buddyName} nudged you`
+
+            return (
+              <div key={msg.id} className="w-full flex justify-center my-2">
+                <div className="w-full max-w-xs sm:max-w-sm rounded-2xl bg-gradient-to-br from-amber-500/15 via-[#FBBF24]/15 to-amber-500/10 dark:from-amber-950/50 dark:via-[#1E1B16] dark:to-amber-950/40 border border-[#FBBF24]/45 px-4 py-3 shadow-xs space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="w-7 h-7 rounded-full bg-[#FBBF24] text-[#1A1610] flex items-center justify-center shrink-0 shadow-xs">
+                        <HandWaving size={15} weight="fill" />
+                      </span>
+                      <span className="text-xs font-black text-text-primary tracking-tight">
+                        {nudgeHeading}
+                      </span>
+                    </div>
+                    <span className="text-[9px] font-mono-tabular text-text-muted shrink-0">
+                      {new Date(msg.created_at).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                  </div>
+                  <p className="text-xs font-semibold text-text-primary leading-snug pl-9">
+                    {msg.content}
+                  </p>
+                  {verseText && (
+                    <p className="text-[11px] italic text-text-secondary pl-9 leading-snug">
+                      &ldquo;{verseText}&rdquo;{verseRef ? ` — ${verseRef}` : ''}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )
+          }
+
+          // Type 3: System Updates (Centralized Gray Text Blocks)
           if (msg.message_type === 'system') {
             return (
               <div key={msg.id} className="w-full flex justify-center my-1.5">
@@ -1552,8 +1558,12 @@ export default function BuddyChatPage() {
             )
           }
 
-          // Type 4: Scripture Reference Card
-          if (msg.message_type === 'scripture' || (msg as any).meta?.verseReference) {
+          // Type 5: Scripture Reference Card
+          if (
+            msg.message_type === 'scripture' ||
+            msg.message_type === 'verse_share' ||
+            (msg as any).meta?.verseReference
+          ) {
             const verseRef = (msg as any).meta?.verseReference || 'Scripture'
             let verseText = (msg as any).meta?.verseText
             const versionId = (msg as any).meta?.versionId?.toUpperCase()

@@ -1,16 +1,12 @@
 import { NextResponse, NextRequest } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
-
-async function getAuthenticatedUser(req: NextRequest | Request, supabase: any) {
-  const authHeader = req.headers.get('Authorization') || req.headers.get('authorization')
-  if (authHeader?.startsWith('Bearer ')) {
-    const token = authHeader.split(' ')[1]
-    const { data: userData } = await supabase.auth.getUser(token)
-    if (userData?.user) return userData.user
-  }
-  const { data: userData } = await supabase.auth.getUser()
-  return userData?.user || null
-}
+import {
+  ALLOWED_MESSAGE_TYPES,
+  type BuddyMessageType,
+  getAuthenticatedUser,
+  resolveBuddyConnectionAndChat,
+  resolveSenderDisplayName,
+} from '@/lib/buddies/chatServer'
 
 export async function GET(req: NextRequest) {
   try {
@@ -28,21 +24,46 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const { data: messages, error } = await (supabase
-      .from('messages') as any)
-      .select('id, sender_id, recipient_id, content, message_type, meta, created_at')
-      .or(`and(sender_id.eq.${user.id},recipient_id.eq.${buddyId}),and(sender_id.eq.${buddyId},recipient_id.eq.${user.id})`)
+    // Look up existing buddy_chats.id if available so legacy chat_id-only rows are also returned
+    let chatId: string | null = null
+    const { data: conn } = await (supabase.from('buddies') as any)
+      .select('id')
+      .or(
+        `and(user_id.eq.${user.id},buddy_id.eq.${buddyId}),and(user_id.eq.${buddyId},buddy_id.eq.${user.id})`
+      )
+      .eq('status', 'accepted')
+      .maybeSingle()
+
+    if (conn?.id) {
+      const { data: chatRow } = await (supabase.from('buddy_chats') as any)
+        .select('id')
+        .eq('buddy_connection_id', conn.id)
+        .maybeSingle()
+      chatId = chatRow?.id || null
+    }
+
+    const pairFilter = chatId
+      ? `chat_id.eq.${chatId},and(sender_id.eq.${user.id},recipient_id.eq.${buddyId}),and(sender_id.eq.${buddyId},recipient_id.eq.${user.id})`
+      : `and(sender_id.eq.${user.id},recipient_id.eq.${buddyId}),and(sender_id.eq.${buddyId},recipient_id.eq.${user.id})`
+
+    const { data: messages, error } = await (supabase.from('messages') as any)
+      .select('id, chat_id, sender_id, recipient_id, content, message_type, meta, created_at')
+      .or(pairFilter)
       .order('created_at', { ascending: true })
 
     if (error) throw error
 
     return NextResponse.json({
       success: true,
+      chatId,
       messages: messages || [],
     })
   } catch (error: any) {
     console.error('Buddy messages GET error:', error)
-    return NextResponse.json({ error: error?.message || 'Failed to fetch messages' }, { status: 500 })
+    return NextResponse.json(
+      { error: error?.message || 'Failed to fetch messages' },
+      { status: 500 }
+    )
   }
 }
 
@@ -51,8 +72,13 @@ export async function POST(req: NextRequest) {
     const body = await req.json()
     const { recipientId, content, messageType = 'text', meta = {} } = body
 
-    if (!recipientId || !content?.trim()) {
+    const trimmedContent = typeof content === 'string' ? content.trim() : ''
+    if (!recipientId || !trimmedContent) {
       return NextResponse.json({ error: 'Recipient and content are required' }, { status: 400 })
+    }
+
+    if (!ALLOWED_MESSAGE_TYPES.includes(messageType as BuddyMessageType)) {
+      return NextResponse.json({ error: `Unsupported message type: ${messageType}` }, { status: 400 })
     }
 
     const supabase = await createClient()
@@ -62,17 +88,19 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    // 1. Verify Connection & Type (Square Connection vs True Buddy)
-    const { data: connection } = await (supabase
-      .from('buddies') as any)
-      .select('id, status, connection_type')
-      .or(`and(user_id.eq.${user.id},buddy_id.eq.${recipientId}),and(user_id.eq.${recipientId},buddy_id.eq.${user.id})`)
-      .maybeSingle()
+    // 1. Verify accepted buddy (or active Square connection) and resolve/create buddy_chats.id
+    const resolved = await resolveBuddyConnectionAndChat(supabase, user.id, recipientId)
+    if (resolved.error || !resolved.data) {
+      return NextResponse.json(
+        { error: resolved.error || 'Connection not allowed' },
+        { status: resolved.status || 403 }
+      )
+    }
 
-    const isSquareConn = connection?.connection_type === 'square'
+    const { chatId, isSquareConnection } = resolved.data
 
-    // Feature Throttling for Square Connections (no nudges or clockin invites)
-    if (isSquareConn && (messageType === 'nudge' || messageType === 'clockin_invite')) {
+    // Feature throttling for Square Connections (no nudges or clockin invites)
+    if (isSquareConnection && (messageType === 'nudge' || messageType === 'clockin_invite')) {
       return NextResponse.json(
         { error: 'Nudges and Clock-Ins are disabled for Square Connections. Plain messaging only.' },
         { status: 403 }
@@ -80,12 +108,11 @@ export async function POST(req: NextRequest) {
     }
 
     // 3-Message Daily Limit for Square Connections
-    if (isSquareConn) {
+    if (isSquareConnection) {
       const todayStart = new Date()
       todayStart.setHours(0, 0, 0, 0)
 
-      const { count } = await (supabase
-        .from('messages') as any)
+      const { count } = await (supabase.from('messages') as any)
         .select('id', { count: 'exact', head: true })
         .eq('sender_id', user.id)
         .eq('recipient_id', recipientId)
@@ -99,64 +126,70 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 2. Insert Message into Messages table
-    const { data: newMsg, error: msgError } = await (supabase
-      .from('messages') as any)
+    // 2. Insert message with BOTH chat_id and recipient_id
+    const safeMeta = meta && typeof meta === 'object' ? meta : {}
+    const { data: newMsg, error: msgError } = await (supabase.from('messages') as any)
       .insert({
+        chat_id: chatId,
         sender_id: user.id,
         recipient_id: recipientId,
-        content: content.trim(),
+        content: trimmedContent,
         message_type: messageType,
-        meta,
+        meta: safeMeta,
         created_at: new Date().toISOString(),
       })
-      .select()
+      .select('id, chat_id, sender_id, recipient_id, content, message_type, meta, created_at')
       .single()
 
     if (msgError) throw msgError
 
-    // 3. Dispatch Notification (In-App + Web Push) to Recipient
+    // 3. Dispatch single authoritative Notification (In-App + Web Push) to Recipient
+    const senderName = await resolveSenderDisplayName(supabase, user)
     let notifType = messageType === 'nudge' ? 'nudge' : 'buddy_message'
-    const senderName =
-      user.user_metadata?.full_name ||
-      user.user_metadata?.display_name ||
-      user.user_metadata?.name ||
-      'Accountability Buddy'
     let notifTitle = senderName
     let notifIcon = 'chat_circle'
-    let notifBody = content.trim().slice(0, 120)
+    let notifBody = trimmedContent.slice(0, 120)
 
     if (messageType === 'nudge') {
       notifType = 'nudge'
       notifTitle = `${senderName} nudged you!`
       notifIcon = 'hand_waving'
-      notifBody = content.trim() || 'Tap to respond in your Sanctuary fellowship room.'
+      notifBody = trimmedContent || 'Keep showing up in prayer & study.'
+    } else if (messageType === 'image') {
+      notifBody = 'Sent you a picture 📷'
+    } else if (messageType === 'scripture' || messageType === 'verse_share') {
+      const ref = safeMeta?.verseReference
+      notifBody = ref ? `Shared scripture: ${ref} 📖` : `Shared scripture 📖`
     } else if (messageType === 'clockin_invite') {
-      if (meta?.isScheduled) {
+      if (safeMeta?.isScheduled) {
         notifType = 'buddy_scheduled_clockin'
         notifTitle = `Clock-In Scheduled with ${senderName}`
         notifIcon = 'clock'
-        notifBody = `Scheduled ${meta?.discipline === 'study' ? 'Scripture Study' : 'Prayer'} for ${meta?.durationMins || 15} mins.`
+        notifBody = `Scheduled ${safeMeta?.discipline === 'study' ? 'Scripture Study' : 'Prayer'} for ${safeMeta?.durationMins || 15} mins.`
       } else {
         notifType = 'buddy_clockin_started'
         notifTitle = `${senderName} invited you to Clock-In!`
         notifIcon = 'timer'
-        notifBody = `🔥 ${senderName} tapped into the Altar for ${meta?.durationMins || 15}m — tap to join live!`
+        notifBody = `🔥 ${senderName} tapped into the Altar for ${safeMeta?.durationMins || 15}m — tap to join live!`
       }
     }
 
-    const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
-    await dispatchServerNotification({
-      supabase,
-      senderId: user.id,
-      senderName,
-      targetUserIds: [recipientId],
-      type: notifType,
-      title: notifTitle,
-      message: notifBody,
-      url: `/buddy-chat/${user.id}`,
-      icon: notifIcon,
-    })
+    try {
+      const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
+      await dispatchServerNotification({
+        supabase,
+        senderId: user.id,
+        senderName,
+        targetUserIds: [recipientId],
+        type: notifType,
+        title: notifTitle,
+        message: notifBody,
+        url: `/buddy-chat/${user.id}`,
+        icon: notifIcon,
+      })
+    } catch (notifErr) {
+      console.error('Buddy message notification error (non-fatal):', notifErr)
+    }
 
     return NextResponse.json({
       success: true,
