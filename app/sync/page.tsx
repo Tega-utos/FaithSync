@@ -195,22 +195,57 @@ export default function SyncPage() {
     }
   }
 
-  const buddies: BuddyItem[] = activeBuddies.map((c) => ({
-    id: c.partnerId,
-    connectionId: c.id,
-    name: c.partnerName,
-    initial: c.partnerInitial,
-    avatarUrl: c.partnerAvatar,
-    church: c.partnerChurch,
-    isOnline: Boolean(c.isOnline || c.isLiveNow),
-    isLiveNow: Boolean(c.isLiveNow),
-    liveDiscipline: c.liveDiscipline,
-    liveFocusText: c.liveFocusText,
-    liveStartedAt: c.liveStartedAt,
-    liveDurationMins: c.liveDurationMins,
-    lastActive: c.lastActive || 'Active today',
-    lastMessage: c.lastMessage || 'Let’s clock in together!',
-  }))
+  const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set())
+
+  // Global lightweight presence channel so buddy cards show real Live now / Online / Offline status
+  useEffect(() => {
+    if (!currentUser?.id) return
+    const supabase = createClient()
+    const channel = supabase.channel('faithsync_global_presence', {
+      config: { presence: { key: currentUser.id } },
+    })
+
+    const syncOnline = () => {
+      const state = channel.presenceState()
+      setOnlineUserIds(new Set(Object.keys(state)))
+    }
+
+    channel
+      .on('presence', { event: 'sync' }, syncOnline)
+      .on('presence', { event: 'join' }, syncOnline)
+      .on('presence', { event: 'leave' }, syncOnline)
+      .subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          await channel.track({ userId: currentUser.id, onlineAt: new Date().toISOString() })
+        }
+      })
+
+    return () => {
+      channel.untrack()
+      supabase.removeChannel(channel)
+    }
+  }, [currentUser?.id])
+
+  const buddies: BuddyItem[] = activeBuddies.map((c) => {
+    const isLive = Boolean(c.isLiveNow)
+    const isOnlineNow = isLive || onlineUserIds.has(c.partnerId)
+    return {
+      id: c.partnerId,
+      connectionId: c.id,
+      name: c.partnerName,
+      initial: c.partnerInitial,
+      avatarUrl: c.partnerAvatar,
+      church: c.partnerChurch,
+      isOnline: isOnlineNow,
+      isLiveNow: isLive,
+      liveDiscipline: c.liveDiscipline,
+      liveFocusText: c.liveFocusText,
+      liveStartedAt: c.liveStartedAt,
+      liveDurationMins: c.liveDurationMins,
+      lastActive: isLive ? 'Live now' : isOnlineNow ? 'Online' : 'Offline',
+      lastMessage: c.lastMessage || 'Altar ready — tap to check in together',
+    }
+  })
 
   const incomingRequests: IncomingRequestItem[] = swrIncoming.map((c) => ({
     id: c.id,
@@ -650,19 +685,28 @@ export default function SyncPage() {
                               <p className="text-xs font-bold text-text-primary group-hover:text-[#FBBF24] transition-colors truncate">
                                 {buddy.name}
                               </p>
-                              {isLive ? (
+                              {isLive && (
                                 <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[8.5px] font-black uppercase tracking-wider flex items-center gap-1 shrink-0 animate-pulse shadow-xs">
                                   <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
                                   {buddy.liveDiscipline === 'study' ? 'LIVE STUDY' : 'LIVE PRAYER'}
                                 </span>
-                              ) : (
-                                <span className="text-[9px] text-text-muted font-mono shrink-0">{buddy.lastActive}</span>
                               )}
+                              <span
+                                className={`text-[9px] font-bold shrink-0 ${
+                                  isLive
+                                    ? 'text-rose-500'
+                                    : buddy.isOnline
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-text-muted'
+                                }`}
+                              >
+                                {buddy.lastActive}
+                              </span>
                             </div>
                             <p
                               className={`text-[11px] truncate max-w-[200px] sm:max-w-xs ${
                                 isLive
-                                  ? 'font-bold text-rose-600 dark:text-rose-400'
+                                  ? 'font-semibold text-text-primary'
                                   : 'text-text-secondary'
                               }`}
                             >
@@ -900,12 +944,15 @@ export default function SyncPage() {
                       <p className="text-[10px] text-text-secondary">
                         {group.category} • {group.church}
                       </p>
-                      {group.isLive && (
-                        <p className="text-[11px] font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1.5 pt-0.5 animate-pulse">
-                          <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
-                          <span>Live Clock-In Ongoing • Tap to join!</span>
-                        </p>
-                      )}
+                      <p
+                        className={`text-[11px] truncate max-w-[220px] sm:max-w-sm pt-0.5 ${
+                          group.isLive
+                            ? 'font-semibold text-rose-600 dark:text-rose-400'
+                            : 'text-text-secondary'
+                        }`}
+                      >
+                        {group.lastMessage || 'Fellowship altar ready — invite the group to clock in'}
+                      </p>
                     </div>
 
                     <span className="text-[10px] font-mono font-bold text-[#FBBF24] bg-[#FDF9F1] dark:bg-amber-950/30 px-2 py-0.5 rounded-md border border-[#FBBF24]/35">
@@ -985,8 +1032,8 @@ export default function SyncPage() {
                       avatarUrl: c.partnerAvatar,
                       church: c.partnerChurch,
                       isOnline: false,
-                      lastActive: 'Active today',
-                      lastMessage: 'Let’s clock in together!',
+                      lastActive: 'Offline',
+                      lastMessage: 'Altar ready — tap to check in together',
                     }))
                   )
                 } catch (err: any) {

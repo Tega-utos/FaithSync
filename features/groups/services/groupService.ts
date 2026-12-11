@@ -1,6 +1,7 @@
 import { createClient } from '@/lib/supabase/client'
 import { normalizeCode, generateUnambiguousCode } from '@/lib/utils/syncCodes'
 import { getMemoryCache, setMemoryCache } from '@/lib/cache/clientCache'
+import { getDevotionState } from '@/lib/devotionSync'
 
 export interface GroupItem {
   id: string
@@ -12,6 +13,7 @@ export interface GroupItem {
   memberCount: number
   isLive: boolean
   activeTimeToday: string
+  lastMessage?: string
 }
 
 export interface GroupChatMessage {
@@ -45,7 +47,7 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
   const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
 
   try {
-    const [groupsRes, membersRes, liveSessionsRes, liveMessagesRes, liveGroupMessagesRes] = await Promise.all([
+    const [groupsRes, membersRes, liveSessionsRes, liveMessagesRes, liveGroupMessagesRes, recentGroupMsgsRes] = await Promise.all([
       supabase
         .from('groups')
         .select('id, name, category, church, code, guidelines, is_private, created_at')
@@ -68,6 +70,10 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
         .select('id, group_id, meta, created_at')
         .eq('message_type', 'clockin_invite')
         .gte('created_at', twoHoursAgo),
+      (supabase.from('group_messages') as any)
+        .select('id, group_id, content, message_type, meta, created_at')
+        .order('created_at', { ascending: false })
+        .limit(200),
     ])
 
     if (groupsRes.error || !groupsRes.data) {
@@ -111,6 +117,34 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
       }
     })
 
+    const latestMsgByGroup = new Map<string, any>()
+    if (recentGroupMsgsRes?.data) {
+      for (const m of recentGroupMsgsRes.data) {
+        if (m.group_id && !latestMsgByGroup.has(m.group_id)) {
+          latestMsgByGroup.set(m.group_id, m)
+        }
+      }
+    }
+
+    const formatGroupPreview = (msg: any): string => {
+      if (!msg) return 'Fellowship altar ready — invite the group to clock in'
+      const type = msg.message_type || 'text'
+      if (type === 'clockin_invite') {
+        const disc = msg.meta?.discipline === 'study' ? 'Scripture Study' : 'Prayer'
+        const mins = Number(msg.meta?.durationMins) || 30
+        const startRef = msg.meta?.scheduledAt || msg.meta?.startedAt || msg.created_at
+        const state = getDevotionState(startRef, mins, msg.meta?.endedAt)
+        if (state === 'live') return `⏱️ Live ${mins}m ${disc} cohort in progress`
+        if (state === 'scheduled') return `📅 Scheduled ${mins}m ${disc} cohort`
+        return `✓ Completed ${mins}m ${disc} cohort`
+      }
+      if (type === 'scripture' || type === 'verse_share') {
+        return `📖 Shared ${msg.meta?.verseReference || 'Scripture'}`
+      }
+      if (type === 'image') return '📷 Shared a photo'
+      return msg.content || 'Fellowship update'
+    }
+
     const filtered = groupsRes.data.filter((g: any) => !g.is_private)
     const result = filtered.map((g: any) => ({
       id: g.id,
@@ -122,6 +156,7 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
       memberCount: memberCounts.get(g.id) || 1,
       isLive: activeGroupIds.has(g.id),
       activeTimeToday: '30m',
+      lastMessage: formatGroupPreview(latestMsgByGroup.get(g.id)),
     }))
 
     setMemoryCache(cacheKey, result)

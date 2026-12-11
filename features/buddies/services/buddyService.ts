@@ -1,6 +1,7 @@
 import { createClient } from '@/lib/supabase/client'
 import { normalizeCode } from '@/lib/utils/syncCodes'
 import { getMemoryCache, setMemoryCache, invalidateMemoryCache } from '@/lib/cache/clientCache'
+import { getDevotionState } from '@/lib/devotionSync'
 
 export interface BuddyProfile {
   id: string
@@ -348,8 +349,8 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
       )
     )
 
-    // 3. Fetch partner profiles, active sessions, and live messages in parallel
-    const [profilesRes, sessionsRes, messagesRes] = await Promise.all([
+    // 3. Fetch partner profiles, active sessions, live clock-in invites, and latest messages in parallel
+    const [profilesRes, sessionsRes, messagesRes, recentMsgsRes] = await Promise.all([
       partnerIds.length > 0
         ? supabase.from('profiles').select('id, display_name, avatar_url, buddy_code').in('id', partnerIds)
         : Promise.resolve({ data: [] }),
@@ -363,7 +364,63 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
         .select('id, sender_id, recipient_id, content, message_type, meta, created_at')
         .eq('message_type', 'clockin_invite')
         .gte('created_at', twoHoursAgo),
+      (supabase.from('messages') as any)
+        .select('id, sender_id, recipient_id, content, message_type, meta, created_at')
+        .or(`sender_id.eq.${currentUserId},recipient_id.eq.${currentUserId}`)
+        .order('created_at', { ascending: false })
+        .limit(200),
     ])
+
+    const latestMsgByPartner = new Map<string, any>()
+    if (recentMsgsRes?.data) {
+      for (const m of recentMsgsRes.data) {
+        const otherId = m.sender_id === currentUserId ? m.recipient_id : m.sender_id
+        if (otherId && !latestMsgByPartner.has(otherId)) {
+          latestMsgByPartner.set(otherId, m)
+        }
+      }
+    }
+
+    const formatBuddyPreview = (msg: any): string => {
+      if (!msg) return 'Altar ready — tap to check in together'
+      const isMe = msg.sender_id === currentUserId
+      const type = msg.message_type || 'text'
+
+      if (type === 'clockin_invite') {
+        const disc = msg.meta?.discipline === 'study' ? 'Scripture Study' : 'Prayer'
+        const mins = Number(msg.meta?.durationMins) || 15
+        const startRef = msg.meta?.scheduledAt || msg.meta?.startedAt || msg.created_at
+        const state = getDevotionState(startRef, mins, msg.meta?.endedAt)
+        if (state === 'live') {
+          return isMe
+            ? `⏱️ You started a ${mins}m ${disc} altar`
+            : `⏱️ Live ${mins}m ${disc} in progress`
+        }
+        if (state === 'scheduled') {
+          return `📅 Scheduled ${mins}m ${disc} together`
+        }
+        return `✓ Completed ${mins}m ${disc} session`
+      }
+
+      if (type === 'scripture' || type === 'verse_share') {
+        const ref = msg.meta?.verseReference || 'Scripture'
+        return isMe ? `📖 You shared ${ref}` : `📖 Shared ${ref}`
+      }
+
+      if (type === 'image') {
+        return isMe ? '📷 You shared a photo' : '📷 Shared a photo'
+      }
+
+      if (type === 'nudge') {
+        return isMe ? '👋 You nudged them to stay steady' : '👋 Nudged you to keep showing up'
+      }
+
+      if (type === 'system') {
+        return msg.content || 'Accountability update'
+      }
+
+      return isMe ? `You: ${msg.content}` : msg.content
+    }
 
     const profilesMap = new Map<string, any>()
     if (profilesRes.data) {
@@ -451,12 +508,8 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
         liveFocusText: liveInfo?.focusText,
         liveStartedAt: liveInfo?.startedAt,
         liveDurationMins: liveInfo?.durationMins,
-        lastActive: isLive ? 'Clocked in now' : 'Active today',
-        lastMessage: isLive
-          ? `🔴 Live ${liveDisc === 'prayer' ? 'Prayer' : 'Scripture Study'} Ongoing${
-              liveInfo?.focusText ? ` • "${liveInfo.focusText}"` : ''
-            } • Tap to join!`
-          : 'Let’s clock in together!',
+        lastActive: isLive ? 'Live now' : 'Offline',
+        lastMessage: formatBuddyPreview(latestMsgByPartner.get(partnerId)),
       }
 
       if (row.status === 'accepted') {
