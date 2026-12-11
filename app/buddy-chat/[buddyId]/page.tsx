@@ -268,6 +268,9 @@ export default function BuddyChatPage() {
     isSpeakerMuted,
     isSelfSpeaking,
     hasMicPermission,
+    activePeers,
+    audioBlocked,
+    unlockAudio,
     toggleMic,
     toggleSpeaker,
   } = useWebRTCAudio({
@@ -475,6 +478,15 @@ export default function BuddyChatPage() {
       } else if (payload?.event === 'live_clockin_end' && payload?.payload?.senderId === buddyId) {
         setToastMessage(`${buddyName} ended the live session.`)
         setTimeout(() => setToastMessage(null), 3000)
+      } else if (payload?.event === 'buddy_nudge' && payload?.payload?.senderId === buddyId) {
+        if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+          try {
+            navigator.vibrate([120, 60, 120])
+          } catch {}
+        }
+        setToastMessage(`👋 ${buddyName} nudged you: ${payload.payload.message || 'Keep showing up!'}`)
+        setTimeout(() => setToastMessage(null), 4500)
+        return
       } else if (payload?.event === 'new_message' && payload?.payload?.message) {
         const incoming = payload.payload.message as ChatMessage
         setMessages((prev) => {
@@ -1059,7 +1071,7 @@ export default function BuddyChatPage() {
     }
   }, [joinLiveParam, loading, messages, currentUser])
 
-  // Send Nudge (Persisted via /api/buddy/nudge & Throttled for Square Connections)
+  // Send Nudge (Clean alert/buzz to buddy without cluttering chat)
   const handleSendNudge = async () => {
     setIsMenuOpen(false)
     if (!currentUser) return
@@ -1070,34 +1082,17 @@ export default function BuddyChatPage() {
       return
     }
 
-    const nudgeContent = 'Keep showing up in prayer & Scripture today!'
-    const tempId = `temp-nudge-${Date.now()}`
-    const optMsg: ChatMessage = {
-      id: tempId,
-      sender_id: currentUser.id,
-      recipient_id: buddyId,
-      content: nudgeContent,
-      message_type: 'nudge',
-      meta: {
-        senderName:
-          currentUser?.user_metadata?.full_name ||
-          currentUser?.user_metadata?.display_name ||
-          'You',
-        verseReference: 'Hebrews 12:1',
-        verseText: 'Let us run with endurance the race set before us.',
-      },
-      created_at: new Date().toISOString(),
-    }
-    setMessages((prev) => [...prev, optMsg])
-
     try {
-      const saved = await sendBuddyNudge(buddyId, currentUser.id, nudgeContent)
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? (saved as any) : m)))
-      setToastMessage(`Nudge sent to ${buddyName} 👋`)
+      await sendBuddyNudge(buddyId, currentUser.id)
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        try {
+          navigator.vibrate(80)
+        } catch {}
+      }
+      setToastMessage(`Nudge sent to ${buddyName}! 👋`)
       setTimeout(() => setToastMessage(null), 3000)
     } catch (err: any) {
       console.error('Send nudge error:', err)
-      setMessages((prev) => prev.filter((m) => m.id !== tempId))
       setToastMessage(err?.message || 'Failed to send nudge. Please try again.')
       setTimeout(() => setToastMessage(null), 3500)
     }
@@ -2375,12 +2370,32 @@ export default function BuddyChatPage() {
               </div>
             </div>
 
-            {/* Speaking Status Pill */}
-            {(isSelfSpeaking || isBuddySpeaking) && (
+            {/* iPhone / Browser Autoplay Unlock Pill */}
+            {audioBlocked && (
+              <div className="flex justify-center -my-1 animate-in fade-in">
+                <button
+                  type="button"
+                  onClick={() => unlockAudio()}
+                  className="px-4 py-1.5 rounded-full bg-[#FBBF24] text-[#1A1610] text-xs font-black flex items-center gap-1.5 shadow-lg active:scale-95 transition-all cursor-pointer"
+                >
+                  <SpeakerHigh size={15} weight="fill" />
+                  <span>Tap to Enable Live Voice Audio</span>
+                </button>
+              </div>
+            )}
+
+            {/* Speaking / Voice Connected Status Pill */}
+            {(isSelfSpeaking || isBuddySpeaking || activePeers.length > 0) && (
               <div className="flex justify-center -my-2 animate-in fade-in">
                 <span className="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold flex items-center gap-1.5 shadow-sm">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                  <span>{isBuddySpeaking ? `${buddyName} is speaking...` : 'You are speaking...'}</span>
+                  <span>
+                    {isBuddySpeaking
+                      ? `${buddyName} is speaking...`
+                      : isSelfSpeaking
+                      ? 'You are speaking...'
+                      : 'Voice connected'}
+                  </span>
                 </span>
               </div>
             )}

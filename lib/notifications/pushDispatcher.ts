@@ -95,11 +95,26 @@ export async function dispatchServerNotification({
     console.error('In-app notification insert note:', dbErr)
   }
 
-  // 2. Dispatch Web Push
+  // 2. Dispatch Web Push (uses SECURITY DEFINER RPC so sender can reach recipient push_subscriptions across RLS)
   try {
-    const { data: subscriptions } = await ((supabase as any).from('push_subscriptions'))
-      .select('id, user_id, endpoint, p256dh, auth_key')
-      .in('user_id', targetUserIds)
+    let subscriptions: any[] | null = null
+
+    try {
+      const { data: rpcSubs, error: rpcErr } = await (supabase as any).rpc(
+        'get_push_subscriptions_for_users',
+        { target_ids: targetUserIds }
+      )
+      if (!rpcErr && Array.isArray(rpcSubs)) {
+        subscriptions = rpcSubs
+      }
+    } catch {}
+
+    if (!subscriptions) {
+      const { data: directSubs } = await ((supabase as any).from('push_subscriptions'))
+        .select('id, user_id, endpoint, p256dh, auth_key, auth')
+        .in('user_id', targetUserIds)
+      subscriptions = directSubs || []
+    }
 
     if (
       subscriptions &&
@@ -119,7 +134,7 @@ export async function dispatchServerNotification({
           title,
           body: message,
           icon: pushIconUrl,
-          badge: '/assets/logo.png',
+          badge: '/assets/fs-icon-192.png',
           url: routeUrl,
           tag: `${type}-${Date.now()}`,
           data: {
@@ -133,20 +148,22 @@ export async function dispatchServerNotification({
 
         await Promise.allSettled(
           subscriptions.map(async (sub: any) => {
+            const authVal = sub.auth_key || sub.auth
+            if (!sub.endpoint || !sub.p256dh || !authVal) return
             try {
               await webpush.default.sendNotification(
                 {
                   endpoint: sub.endpoint,
                   keys: {
                     p256dh: sub.p256dh,
-                    auth: sub.auth_key,
+                    auth: authVal,
                   },
                 },
                 payload
               )
             } catch (pushErr: any) {
               if (pushErr?.statusCode === 410 || pushErr?.statusCode === 404) {
-                expiredSubIds.push(sub.id)
+                if (sub.id) expiredSubIds.push(sub.id)
               }
             }
           })

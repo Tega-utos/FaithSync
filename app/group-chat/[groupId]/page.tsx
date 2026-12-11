@@ -197,7 +197,10 @@ export default function GroupChatPage() {
     isSpeakerMuted,
     isSelfSpeaking,
     hasMicPermission,
+    activePeers,
     speakingPeers,
+    audioBlocked,
+    unlockAudio,
     toggleMic,
     toggleSpeaker,
   } = useWebRTCAudio({
@@ -2287,12 +2290,32 @@ export default function GroupChatPage() {
               </div>
             </div>
 
-            {/* Speaking Status Banner */}
-            {(isSelfSpeaking || Object.values(speakingPeers).some(Boolean)) && (
+            {/* iPhone / Browser Autoplay Unlock Pill */}
+            {audioBlocked && (
+              <div className="flex justify-center -my-1 animate-in fade-in">
+                <button
+                  type="button"
+                  onClick={() => unlockAudio()}
+                  className="px-4 py-1.5 rounded-full bg-[#FBBF24] text-[#1A1610] text-xs font-black flex items-center gap-1.5 shadow-lg active:scale-95 transition-all cursor-pointer"
+                >
+                  <SpeakerHigh size={15} weight="fill" />
+                  <span>Tap to Enable Live Voice Audio</span>
+                </button>
+              </div>
+            )}
+
+            {/* Speaking / Voice Connected Status Banner */}
+            {(isSelfSpeaking || Object.values(speakingPeers).some(Boolean) || activePeers.length > 0) && (
               <div className="flex justify-center -my-2 animate-in fade-in">
                 <span className="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold flex items-center gap-1.5 shadow-sm">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                  <span>{isSelfSpeaking ? 'You are speaking...' : 'Member is speaking aloud...'}</span>
+                  <span>
+                    {isSelfSpeaking
+                      ? 'You are speaking...'
+                      : Object.values(speakingPeers).some(Boolean)
+                      ? 'Member is speaking aloud...'
+                      : `Voice connected (${activePeers.length} peer${activePeers.length === 1 ? '' : 's'})`}
+                  </span>
                 </span>
               </div>
             )}

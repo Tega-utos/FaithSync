@@ -790,13 +790,13 @@ export async function sendBuddyMessage(
 }
 
 /**
- * Send a persistent accountability nudge through the real chat pipeline
+ * Send a clean accountability nudge alert (in-app + Web Push + live buzz) without cluttering chat
  */
 export async function sendBuddyNudge(
   buddyId: string,
   currentUserId: string,
   content?: string
-): Promise<BuddyChatMessage> {
+): Promise<{ success: boolean; message: string }> {
   const supabase = createClient()
   const {
     data: { session },
@@ -814,25 +814,32 @@ export async function sendBuddyNudge(
   })
 
   const data = await res.json().catch(() => ({}))
-  if (!res.ok || !data.message) {
+  if (!res.ok) {
     throw new Error(data.error || 'Failed to send nudge.')
   }
 
-  const savedMsg: BuddyChatMessage = {
-    id: data.message.id,
-    chat_id: data.message.chat_id,
-    sender_id: data.message.sender_id,
-    recipient_id: data.message.recipient_id,
-    content: data.message.content,
-    message_type: data.message.message_type as any,
-    meta: data.message.meta,
-    created_at: data.message.created_at,
+  // Also send an instant ephemeral buzz over the active Realtime channel if buddy is online
+  try {
+    const pairKey = getBuddyPairKey(currentUserId, buddyId)
+    const channel = activeBuddyChannels.get(pairKey)
+    if (channel) {
+      channel.send({
+        type: 'broadcast',
+        event: 'buddy_nudge',
+        payload: {
+          senderId: currentUserId,
+          senderName: data.senderName || 'Your Buddy',
+          message: data.message || content || 'Keep showing up in prayer & Scripture today!',
+          timestamp: Date.now(),
+        },
+      })
+    }
+  } catch (_) {}
+
+  return {
+    success: true,
+    message: data.message || content || 'Keep showing up in prayer & Scripture today!',
   }
-
-  appendMessageToLocalCache(buddyId, savedMsg)
-  broadcastBuddyMessage(buddyId, currentUserId, savedMsg)
-
-  return savedMsg
 }
 
 /**
@@ -872,6 +879,9 @@ export function subscribeToBuddyMessages(
       onChange(payload)
     })
     .on('broadcast', { event: 'live_clockin_end' }, (payload) => {
+      onChange(payload)
+    })
+    .on('broadcast', { event: 'buddy_nudge' }, (payload) => {
       onChange(payload)
     })
     .subscribe((status) => {
