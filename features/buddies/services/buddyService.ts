@@ -399,11 +399,12 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
       const now = Date.now()
       messagesRes.data.forEach((m: any) => {
         if (m.meta) {
+          if (m.meta.endedAt) return
           const startMs = m.meta.startedAt
             ? new Date(m.meta.startedAt).getTime()
             : new Date(m.created_at).getTime()
           const durationMins = Number(m.meta.durationMins) || 15
-          if (now < startMs + durationMins * 60 * 1000) {
+          if (now >= startMs && now < startMs + durationMins * 60 * 1000) {
             if (m.sender_id) {
               liveUsersMap.set(m.sender_id, {
                 discipline: m.meta.discipline === 'study' ? 'study' : 'prayer',

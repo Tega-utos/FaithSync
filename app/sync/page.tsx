@@ -881,7 +881,7 @@ export default function SyncPage() {
               groups.map((group) => (
                 <Link
                   key={group.id}
-                  href={`/group-chat/${group.id}`}
+                  href={group.isLive ? `/group-chat/${group.id}?joinLive=true` : `/group-chat/${group.id}`}
                   className="faith-card p-4 block hover:border-[#FBBF24]/50 transition-colors group"
                 >
                   <div className="flex items-start justify-between">

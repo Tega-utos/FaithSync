@@ -21,14 +21,16 @@ export interface GroupChatMessage {
   sender_initial: string
   content: string
   created_at: string
-  message_type?: 'text' | 'clockin_invite' | 'nudge' | 'system'
+  message_type?: 'text' | 'clockin_invite' | 'nudge' | 'system' | 'image' | 'scripture'
   meta?: {
     discipline?: 'prayer' | 'study'
     durationMins?: number
     focusText?: string
     startedAt?: string
     scheduledAt?: string
+    endedAt?: string
     isScheduled?: boolean
+    [key: string]: any
   }
 }
 
@@ -98,11 +100,12 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
 
     allLiveMessages.forEach((m: any) => {
       if (m.group_id && m.meta) {
+        if (m.meta.endedAt) return
         const startMs = m.meta.startedAt
           ? new Date(m.meta.startedAt).getTime()
           : new Date(m.created_at).getTime()
         const durationMins = Number(m.meta.durationMins) || 15
-        if (now < startMs + durationMins * 60 * 1000) {
+        if (now >= startMs && now < startMs + durationMins * 60 * 1000) {
           activeGroupIds.add(m.group_id)
         }
       }
@@ -477,15 +480,8 @@ export async function sendGroupMessage(
       } catch (_) {}
     }
 
-    // Broadcast instant real-time websocket event across group members
-    try {
-      const channel = supabase.channel(`group_chat_${groupId}`)
-      channel.send({
-        type: 'broadcast',
-        event: 'new_message',
-        payload: { message: finalMsg },
-      })
-    } catch (_) {}
+    // Broadcast instant real-time websocket event across group members over active subscribed channel
+    broadcastGroupMessage(groupId, finalMsg)
 
     return finalMsg
   }
@@ -493,8 +489,40 @@ export async function sendGroupMessage(
   return null
 }
 
+// Registry of active subscribed Realtime channels per groupId
+const activeGroupChannels = new Map<string, any>()
+
+export function broadcastGroupMessage(groupId: string, message: GroupChatMessage) {
+  try {
+    const channel = activeGroupChannels.get(groupId)
+    if (channel) {
+      channel.send({
+        type: 'broadcast',
+        event: 'new_message',
+        payload: { message },
+      })
+    }
+  } catch (_) {}
+}
+
+export function broadcastGroupLiveNudge(
+  groupId: string,
+  payload: { id: string; senderId: string; senderName: string; emoji: string; text: string }
+) {
+  try {
+    const channel = activeGroupChannels.get(groupId)
+    if (channel) {
+      channel.send({
+        type: 'broadcast',
+        event: 'group_live_nudge',
+        payload,
+      })
+    }
+  } catch (_) {}
+}
+
 /**
- * Full CRUD real-time subscription for group messages with dual-channel fallback
+ * Full CRUD real-time subscription for group messages with active channel reuse
  */
 export function subscribeToGroupMessages(
   groupId: string,
@@ -524,15 +552,27 @@ export function subscribeToGroupMessages(
     .on('broadcast', { event: 'group_live_end' }, (payload) => {
       onChange(payload)
     })
-    .subscribe()
+    .on('broadcast', { event: 'group_live_nudge' }, (payload) => {
+      onChange(payload)
+    })
+    .subscribe((status) => {
+      if (status === 'SUBSCRIBED') {
+        activeGroupChannels.set(groupId, channel)
+      }
+    })
+
+  activeGroupChannels.set(groupId, channel)
 
   return () => {
+    if (activeGroupChannels.get(groupId) === channel) {
+      activeGroupChannels.delete(groupId)
+    }
     supabase.removeChannel(channel)
   }
 }
 
 /**
- * Broadcast group live clock-in session state across all members
+ * Broadcast group live clock-in session state across all members over active subscribed channel
  */
 export function broadcastGroupLiveState(
   groupId: string,
@@ -541,13 +581,14 @@ export function broadcastGroupLiveState(
   sessionData?: any
 ) {
   try {
-    const supabase = createClient()
-    const channel = supabase.channel(`group_chat_${groupId}`)
-    channel.send({
-      type: 'broadcast',
-      event: action === 'start' ? 'group_live_start' : 'group_live_end',
-      payload: { ...sessionData, senderId: currentUserId, timestamp: Date.now() },
-    })
+    const channel = activeGroupChannels.get(groupId)
+    if (channel) {
+      channel.send({
+        type: 'broadcast',
+        event: action === 'start' ? 'group_live_start' : 'group_live_end',
+        payload: { ...sessionData, senderId: currentUserId, timestamp: Date.now() },
+      })
+    }
   } catch (_) {}
 }
 

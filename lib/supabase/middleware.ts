@@ -21,6 +21,30 @@ export async function updateSession(request: NextRequest) {
     return supabaseResponse
   }
 
+  const isPublicAuthRoute =
+    pathname === '/' ||
+    pathname === '/welcome' ||
+    pathname === '/login' ||
+    pathname === '/signup' ||
+    pathname === '/register' ||
+    pathname === '/forgot-password' ||
+    pathname === '/reset-password' ||
+    pathname.startsWith('/auth')
+
+  // Fast-path cookie-less public routes (and startup healthchecks) without a Supabase network round-trip
+  const hasAuthCookie = request.cookies
+    .getAll()
+    .some((c) => c.name.startsWith('sb-') || c.name.includes('auth-token'))
+
+  if (!hasAuthCookie) {
+    if (isPublicAuthRoute || pathname === '/onboarding') {
+      return supabaseResponse
+    }
+    const url = request.nextUrl.clone()
+    url.pathname = '/welcome'
+    return NextResponse.redirect(url)
+  }
+
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
 
@@ -49,20 +73,17 @@ export async function updateSession(request: NextRequest) {
     }
   )
 
-  // IMPORTANT: Do NOT rely on raw cookie string checks. Verify actual user session.
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-
-  const isPublicAuthRoute =
-    pathname === '/' ||
-    pathname === '/welcome' ||
-    pathname === '/login' ||
-    pathname === '/signup' ||
-    pathname === '/register' ||
-    pathname === '/forgot-password' ||
-    pathname === '/reset-password' ||
-    pathname.startsWith('/auth')
+  // Verify actual user session with error guard so transient network hiccups never break page loads
+  let user = null
+  try {
+    const { data } = await supabase.auth.getUser()
+    user = data?.user ?? null
+  } catch (err) {
+    console.warn('Middleware auth.getUser network error:', err)
+    if (isPublicAuthRoute || pathname === '/onboarding') {
+      return supabaseResponse
+    }
+  }
 
   // Helper to construct a redirect response while preserving all cookies
   const createRedirectWithCookies = (targetUrl: URL | string) => {

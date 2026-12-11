@@ -246,7 +246,7 @@ export default function BuddyChatPage() {
   const [schedulePreset, setSchedulePreset] = useState<'tomorrow_6am' | 'tomorrow_7am' | 'today_8pm' | 'custom'>('tomorrow_6am')
   const [customScheduledTime, setCustomScheduledTime] = useState('')
 
-  // Live Devotion Room (WebRTC Voice Chat + Realtime Synced Stopwatch)
+  // Live Devotion Room (WebRTC Voice Chat + Server-Anchored Wall-Clock Timer)
   const [isLiveOverlayOpen, setIsLiveOverlayOpen] = useState(false)
   const [isBuddyPresentInRoom, setIsBuddyPresentInRoom] = useState(false)
   const [liveDiscipline, setLiveDiscipline] = useState<'prayer' | 'study'>('prayer')
@@ -254,6 +254,10 @@ export default function BuddyChatPage() {
   const [liveTargetMins, setLiveTargetMins] = useState(15)
   const [liveFocusText, setLiveFocusText] = useState('')
   const [liveTimelineSegments, setLiveTimelineSegments] = useState<TimelineSegment[]>([])
+  const [liveStartedAtMs, setLiveStartedAtMs] = useState<number | null>(null)
+  const [activeLiveMessageId, setActiveLiveMessageId] = useState<string | null>(null)
+  const [hasReachedLiveTarget, setHasReachedLiveTarget] = useState(false)
+  const targetChimePlayedRef = useRef(false)
   const [isBuddySpeaking, setIsBuddySpeaking] = useState(false)
   const [showEndConfirm, setShowEndConfirm] = useState(false)
 
@@ -517,18 +521,42 @@ export default function BuddyChatPage() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  // Live Timer Interval inside Overlay
+  // Server-Anchored Wall-Clock Live Timer (survives tab switches, completes cleanly at target)
   useEffect(() => {
-    let interval: any = null
-    if (isLiveOverlayOpen) {
-      interval = setInterval(() => {
-        setLiveDurationSecs((prev) => prev + 1)
-      }, 1000)
-    } else {
-      clearInterval(interval)
+    if (!isLiveOverlayOpen) {
+      targetChimePlayedRef.current = false
+      setHasReachedLiveTarget(false)
+      return
     }
-    return () => clearInterval(interval)
-  }, [isLiveOverlayOpen])
+
+    const anchorMs = liveStartedAtMs ?? Date.now()
+    const totalTargetSecs = Math.max(60, liveTargetMins * 60)
+
+    const syncTick = () => {
+      const elapsed = Math.max(0, Math.floor((Date.now() - anchorMs) / 1000))
+      const clamped = Math.min(elapsed, totalTargetSecs)
+      setLiveDurationSecs(clamped)
+      if (elapsed >= totalTargetSecs) {
+        setHasReachedLiveTarget(true)
+        if (!targetChimePlayedRef.current) {
+          targetChimePlayedRef.current = true
+          playChime()
+        }
+      }
+    }
+
+    syncTick()
+    const interval = setInterval(syncTick, 1000)
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') syncTick()
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [isLiveOverlayOpen, liveStartedAtMs, liveTargetMins])
 
   // Live Room Presence Tracking (Only mark buddy present when they actually join)
   useEffect(() => {
@@ -802,11 +830,14 @@ export default function BuddyChatPage() {
 
     // 2. If instant live devotion, open live room overlay immediately for creator
     if (!isScheduleEnabled) {
+      const startMs = new Date(metaObj.startedAt).getTime()
       setLiveDiscipline(inviteDiscipline)
       setLiveTargetMins(totalDuration)
       setLiveFocusText(metaObj.focusText)
       setLiveTimelineSegments(metaObj.timelineSegments)
+      setLiveStartedAtMs(startMs)
       setLiveDurationSecs(0)
+      setHasReachedLiveTarget(false)
       setIsLiveOverlayOpen(true)
       playChime()
     }
@@ -821,9 +852,33 @@ export default function BuddyChatPage() {
     try {
       const sent = await sendBuddyMessage(buddyId, currentUser.id, contentText, 'clockin_invite', metaObj)
       setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+      if (sent?.id && !isScheduleEnabled) {
+        setActiveLiveMessageId(sent.id)
+      }
 
       if (!isScheduleEnabled) {
         broadcastBuddyLiveState(buddyId, currentUser.id, 'start', metaObj)
+        // Anchor live room on server
+        const supabase = createClient()
+        const { data: { session } } = await supabase.auth.getSession()
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+        if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
+        const roomId = `buddy-${[currentUser.id, buddyId].sort().join('_')}`
+        fetch('/api/session/live', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'start',
+            liveRoomId: roomId,
+            recipientId: buddyId,
+            messageId: sent?.id,
+            discipline: inviteDiscipline,
+            targetMins: totalDuration,
+            focusText: metaObj.focusText,
+            startedAt: metaObj.startedAt,
+            notifyPartners: false,
+          }),
+        }).catch(() => {})
       }
     } catch (err: any) {
       console.error('Send invite error:', err)
@@ -837,12 +892,13 @@ export default function BuddyChatPage() {
   const handleInstantBuddyClockIn = async () => {
     if (!currentUser) return
 
+    const startedAtISO = new Date().toISOString()
     const contentText = `Sent an invitation for a 15 min Prayer session!`
     const metaObj = {
       discipline: 'prayer' as const,
       durationMins: 15,
       focusText: 'Daily accountability prayer together',
-      startedAt: new Date().toISOString(),
+      startedAt: startedAtISO,
       timelineSegments: [],
     }
 
@@ -853,7 +909,7 @@ export default function BuddyChatPage() {
       content: contentText,
       message_type: 'clockin_invite',
       meta: metaObj,
-      created_at: new Date().toISOString(),
+      created_at: startedAtISO,
     }
     setMessages((prev) => [...prev, optMsg])
 
@@ -861,14 +917,39 @@ export default function BuddyChatPage() {
     setLiveTargetMins(15)
     setLiveFocusText('Daily accountability prayer together')
     setLiveTimelineSegments([])
+    setLiveStartedAtMs(new Date(startedAtISO).getTime())
     setLiveDurationSecs(0)
+    setHasReachedLiveTarget(false)
     setIsLiveOverlayOpen(true)
     playChime()
 
     try {
       const sent = await sendBuddyMessage(buddyId, currentUser.id, contentText, 'clockin_invite', metaObj)
       setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+      if (sent?.id) setActiveLiveMessageId(sent.id)
       broadcastBuddyLiveState(buddyId, currentUser.id, 'start', metaObj)
+
+      const supabase = createClient()
+      const { data: { session } } = await supabase.auth.getSession()
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
+      const roomId = `buddy-${[currentUser.id, buddyId].sort().join('_')}`
+      fetch('/api/session/live', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: 'start',
+          liveRoomId: roomId,
+          recipientId: buddyId,
+          messageId: sent?.id,
+          discipline: 'prayer',
+          targetMins: 15,
+          focusText: metaObj.focusText,
+          startedAt: startedAtISO,
+          notifyPartners: false,
+        }),
+      }).catch(() => {})
+
       setToastMessage(`Live clock-in started with ${buddyName}! ⏱️`)
       setTimeout(() => setToastMessage(null), 3000)
     } catch (err: any) {
@@ -879,12 +960,13 @@ export default function BuddyChatPage() {
     }
   }
 
-  // Join Active Session from Chat Bubble (Hostless Sync)
+  // Join Active Session from Chat Bubble (Server-Anchored Sync)
   const handleJoinSession = async (msg: ChatMessage) => {
     const discipline = msg.meta?.discipline || 'prayer'
     const duration = msg.meta?.durationMins || 15
     const focus = msg.meta?.focusText || ''
     const segments = (msg.meta as any)?.timelineSegments || []
+    const endedAt = (msg.meta as any)?.endedAt
 
     const targetStartTime = msg.meta?.scheduledAt
       ? new Date(msg.meta.scheduledAt).getTime()
@@ -894,33 +976,57 @@ export default function BuddyChatPage() {
       ? new Date(msg.created_at).getTime()
       : Date.now()
 
-    const elapsedSeconds = Math.max(0, Math.floor((Date.now() - targetStartTime) / 1000))
-    const totalDurationSecs = duration * 60
-
-    if (elapsedSeconds >= totalDurationSecs) {
-      alert('This clock-in session has already ended.')
+    if (endedAt || getDevotionState(targetStartTime, duration, endedAt) === 'completed') {
+      setToastMessage('This clock-in session has already ended.')
+      setTimeout(() => setToastMessage(null), 3000)
       return
     }
 
+    const elapsedSeconds = Math.max(0, Math.floor((Date.now() - targetStartTime) / 1000))
+
+    setActiveLiveMessageId(msg.id)
     setLiveDiscipline(discipline)
     setLiveTargetMins(duration)
     setLiveFocusText(focus)
     setLiveTimelineSegments(segments)
+    setLiveStartedAtMs(targetStartTime)
     setLiveDurationSecs(elapsedSeconds)
+    setHasReachedLiveTarget(false)
     setIsLiveOverlayOpen(true)
     playChime()
 
     try {
       fetch('/api/webrtc/ice-servers').catch(() => {})
-      const roomId = `buddy-${buddyId}`
+      const supabase = createClient()
+      const { data: { session } } = await supabase.auth.getSession()
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
+      const roomId = currentUser ? `buddy-${[currentUser.id, buddyId].sort().join('_')}` : `buddy-${buddyId}`
+
       const syncRes = await fetch('/api/session/live', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'sync', liveRoomId: roomId }),
+        headers,
+        body: JSON.stringify({
+          action: 'sync',
+          liveRoomId: roomId,
+          messageId: msg.id,
+          recipientId: buddyId,
+          startedAt: msg.meta?.startedAt || msg.created_at,
+          targetMins: duration,
+        }),
       })
       const syncData = await syncRes.json()
-      if (syncData.elapsedSeconds && syncData.elapsedSeconds > elapsedSeconds) {
-        setLiveDurationSecs(syncData.elapsedSeconds)
+      if (syncData?.success) {
+        if (syncData.isActive === false) {
+          setIsLiveOverlayOpen(false)
+          setToastMessage('This live clock-in session has already ended.')
+          setTimeout(() => setToastMessage(null), 3000)
+          return
+        }
+        if (typeof syncData.elapsedSeconds === 'number') {
+          setLiveStartedAtMs(Date.now() - syncData.elapsedSeconds * 1000)
+          setLiveDurationSecs(syncData.elapsedSeconds)
+        }
       }
     } catch {}
   }
@@ -929,16 +1035,13 @@ export default function BuddyChatPage() {
   useEffect(() => {
     if (!joinLiveParam || autoJoinedLiveRef.current || loading || !currentUser) return
 
-    const now = Date.now()
     const activeInvite = [...messages]
       .reverse()
       .find((m) => {
         if (m.message_type !== 'clockin_invite' || !m.meta) return false
-        const startMs = m.meta.startedAt
-          ? new Date(m.meta.startedAt).getTime()
-          : new Date(m.created_at).getTime()
+        const startVal = m.meta.startedAt || m.created_at
         const durationMins = Number(m.meta.durationMins) || 15
-        return now < startMs + durationMins * 60 * 1000
+        return getDevotionState(startVal, durationMins, (m.meta as any)?.endedAt) === 'live'
       })
 
     if (activeInvite) {
@@ -949,6 +1052,7 @@ export default function BuddyChatPage() {
       setLiveDiscipline('prayer')
       setLiveTargetMins(15)
       setLiveFocusText('Live Devotion Altar')
+      setLiveStartedAtMs(Date.now())
       setLiveDurationSecs(0)
       setIsLiveOverlayOpen(true)
       playChime()
@@ -1028,37 +1132,46 @@ export default function BuddyChatPage() {
     setShowEndConfirm(false)
     setIsLiveOverlayOpen(false)
 
+    const roomId = currentUser ? `buddy-${[currentUser.id, buddyId].sort().join('_')}` : `buddy-${buddyId}`
+
     try {
-      const roomId = `buddy-${buddyId}`
-      // Persist Completed Devotion Session via Server-Validated Live Endpoint
+      const supabase = createClient()
+      const { data: { session } } = await supabase.auth.getSession()
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
+
+      // Persist Completed Devotion Session & stamp meta.endedAt via Server-Validated Live Endpoint
       await fetch('/api/session/live', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           action: 'end',
           liveRoomId: roomId,
+          messageId: activeLiveMessageId,
+          recipientId: buddyId,
           discipline: liveDiscipline,
+          startedAt: liveStartedAtMs ? new Date(liveStartedAtMs).toISOString() : undefined,
           elapsedSeconds: liveDurationSecs,
           targetMins: liveTargetMins,
           focusText: liveFocusText || `Buddy Session with ${buddyName}`,
+          endForAll: true,
         }),
       })
     } catch (err) {
       console.error('Failed to log live session via API:', err)
     }
 
+    setActiveLiveMessageId(null)
+    setLiveStartedAtMs(null)
+
     if (currentUser) {
       broadcastBuddyLiveState(buddyId, currentUser.id, 'end')
+      const refreshed = await fetchBuddyMessages(buddyId, currentUser.id)
+      setMessages((prev) => mergeServerMessages(prev, refreshed as any))
     }
 
-    const endMsg: ChatMessage = {
-      id: `msg-${Date.now()}`,
-      sender_id: 'system',
-      content: `Session ended: Logged ${Math.floor(liveDurationSecs / 60)}m of ${liveDiscipline}. Credited to daily targets! ✓`,
-      message_type: 'system',
-      created_at: new Date().toISOString(),
-    }
-    setMessages((prev) => [...prev, endMsg])
+    setToastMessage(`Logged ${Math.max(1, Math.round(liveDurationSecs / 60))}m of ${liveDiscipline}! ✓`)
+    setTimeout(() => setToastMessage(null), 3500)
   }
 
   // Format live timer display
@@ -1066,15 +1179,12 @@ export default function BuddyChatPage() {
   const s = liveDurationSecs % 60
   const liveFormatted = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 
-  // Find the latest active live clock-in session in the chat
+  // Find the latest active live clock-in session in the chat (respecting meta.endedAt)
   const latestLiveSession = [...messages].reverse().find((m) => {
     if (m.message_type !== 'clockin_invite' || !m.meta) return false
     const durationMins = Number(m.meta.durationMins) || 15
-    const targetStartTime = m.meta.startedAt
-      ? new Date(m.meta.startedAt).getTime()
-      : new Date(m.created_at).getTime()
-    const isLive = Date.now() < targetStartTime + durationMins * 60 * 1000
-    return isLive
+    const startVal = m.meta.startedAt || m.created_at
+    return getDevotionState(startVal, durationMins, (m.meta as any)?.endedAt) === 'live'
   })
 
   if (loading) {
@@ -1353,8 +1463,9 @@ export default function BuddyChatPage() {
             const durationMs = durationMins * 60 * 1000
             const now = currentTimeTick
 
-            // Single source of truth devotion state
-            const devotionState = getDevotionState(targetStartTime, durationMins)
+            // Single source of truth devotion state (respects server-stamped endedAt)
+            const endedAt = (msg.meta as any)?.endedAt
+            const devotionState = getDevotionState(targetStartTime, durationMins, endedAt)
             const isScheduledInFuture = devotionState === 'scheduled'
             const isLiveNow = devotionState === 'live'
             const isExpired = devotionState === 'completed'
@@ -2291,12 +2402,12 @@ export default function BuddyChatPage() {
                     cx="100"
                     cy="100"
                     r="90"
-                    stroke="#FBBF24"
+                    stroke={hasReachedLiveTarget ? '#10B981' : '#FBBF24'}
                     className="transition-all duration-1000"
                     strokeWidth="8"
                     strokeDasharray={DASH_ARRAY}
                     strokeDashoffset={
-                      DASH_ARRAY - ((liveDurationSecs % (liveTargetMins * 60)) / (liveTargetMins * 60)) * DASH_ARRAY
+                      DASH_ARRAY - Math.min(1, liveDurationSecs / Math.max(1, liveTargetMins * 60)) * DASH_ARRAY
                     }
                     strokeLinecap="round"
                     fill="transparent"
@@ -2307,8 +2418,12 @@ export default function BuddyChatPage() {
                   <span className="text-3xl sm:text-4xl font-extrabold font-mono-tabular tracking-tight">
                     {liveFormatted}
                   </span>
-                  <span className="text-xs font-black uppercase tracking-widest text-[#FBBF24] mt-1 capitalize">
-                    {liveDiscipline}
+                  <span
+                    className={`text-xs font-black uppercase tracking-widest mt-1 capitalize ${
+                      hasReachedLiveTarget ? 'text-emerald-400' : 'text-[#FBBF24]'
+                    }`}
+                  >
+                    {hasReachedLiveTarget ? 'Target Reached ✓' : liveDiscipline}
                   </span>
                   <span className="text-[10px] text-slate-400 font-mono-tabular">
                     Target: {liveTargetMins}m

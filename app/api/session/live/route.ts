@@ -1,222 +1,96 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { calculateUserStreak } from '@/lib/utils/streak'
+import {
+  getAuthenticatedUser,
+  resolveBuddyConnectionAndChat,
+  resolveSenderDisplayName,
+} from '@/lib/buddies/chatServer'
 
 export async function POST(req: NextRequest) {
   try {
     const supabase = await createClient()
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
+    const user = await getAuthenticatedUser(req, supabase)
 
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
     const body = await req.json()
-    const { action, chatId, messageId, liveRoomId, discipline, targetMins, focusText } = body
+    const {
+      action,
+      messageId,
+      liveRoomId,
+      discipline,
+      targetMins,
+      focusText,
+      groupId,
+      recipientId,
+      startedAt: clientStartedAt,
+      elapsedSeconds: clientElapsedSeconds,
+      isGroup: bodyIsGroup,
+      endForAll,
+    } = body
 
-    // 1. END SESSION: Server-Validated Anti-Cheat Duration
-    if (action === 'end') {
-      let inviteStartedAt: string | null = null
-      let inviteDurationMins = targetMins || 15
-      let inviteDiscipline: 'prayer' | 'study' = discipline || 'prayer'
-      let inviteFocus = focusText || ''
+    const isGroup = Boolean(groupId || bodyIsGroup)
+    const nowMs = Date.now()
+    const nowISO = new Date(nowMs).toISOString()
 
-      // Look up original clockin_invite message from Postgres if messageId provided
-      if (messageId) {
-        const { data: msg } = await (supabase
-          .from('messages') as any)
-          .select('meta, message_type, content, sender_id, recipient_id, group_id')
-          .eq('id', messageId)
-          .maybeSingle()
-
-        if (msg?.meta) {
-          inviteStartedAt = msg.meta.startedAt || msg.meta.scheduledAt || null
-          inviteDurationMins = Number(msg.meta.durationMins) || inviteDurationMins
-          inviteDiscipline = msg.meta.discipline || inviteDiscipline
-          inviteFocus = msg.meta.focusText || inviteFocus
-        }
-      }
-
-      // Compute deterministic elapsed minutes from server time vs startedAt
-      const startMs = inviteStartedAt ? new Date(inviteStartedAt).getTime() : Date.now() - 60000
-      const nowMs = Date.now()
-      const serverElapsedMins = Math.max(1, Math.floor((nowMs - startMs) / 60000))
-      const actualDurationMinutes = Math.min(inviteDurationMins, serverElapsedMins)
-      const actualDurationSeconds = actualDurationMinutes * 60
-      const targetDurationSeconds = inviteDurationMins * 60
-      const isComplete = actualDurationSeconds >= targetDurationSeconds
-
-      // 3. Insert server-validated record into sessions (for Solo and Buddy clock-ins only, not Group sessions)
-      const isGroupSession = Boolean(body.groupId || body.isGroup)
-      let loggedSession: any = null
-      let updatedStreak = 0
-
-      if (!isGroupSession && actualDurationMinutes >= 1) {
-        const { data: inserted, error: logErr } = await (supabase
-          .from('sessions') as any)
-          .insert({
-            user_id: user.id,
-            type: inviteDiscipline,
-            duration_seconds: actualDurationSeconds,
-            target_duration_seconds: targetDurationSeconds,
-            is_complete: isComplete,
-            reflection: inviteFocus || null,
-            started_at: new Date(startMs).toISOString(),
-            ended_at: new Date(nowMs).toISOString(),
-          })
-          .select()
-          .single()
-
-        if (logErr) {
-          console.error('Error logging server-validated session:', logErr)
-        } else {
-          loggedSession = inserted
-        }
-
-        // 4. Update Consecutive Streak ("All or Nothing" Rule)
-        try {
-          updatedStreak = await calculateUserStreak(user.id, supabase)
-          await Promise.allSettled([
-            (supabase.from('user_stats') as any)
-              .update({ current_streak: updatedStreak, updated_at: new Date().toISOString() })
-              .eq('user_id', user.id),
-            (supabase.from('profiles') as any)
-              .update({ streak_count: updatedStreak })
-              .eq('id', user.id),
-          ])
-        } catch (streakErr) {
-          console.warn('Failed to update streak in live session:', streakErr)
-        }
-      }
-
-      // 5. Insert system message into chat if chatId or messageId present
-      const targetChatRecipient = body.recipientId
-      const targetGroupId = body.groupId
-      if (targetChatRecipient || targetGroupId || chatId) {
-        try {
-          await (supabase.from('messages') as any).insert({
-            sender_id: user.id,
-            recipient_id: targetChatRecipient || null,
-            group_id: targetGroupId || null,
-            content: `Session ended: Logged ${actualDurationMinutes}m of ${
-              inviteDiscipline === 'prayer' ? 'Prayer' : 'Scripture Study'
-            }`,
-            message_type: 'system',
-            meta: {
-              actualDurationMinutes,
-              discipline: inviteDiscipline,
-              isComplete,
-              sessionId: loggedSession?.id,
-            },
-          })
-        } catch (sysMsgErr) {
-          console.error('System message insert note:', sysMsgErr)
-        }
-      }
-
-      // 6. Dispatch Completion Notifications to Buddy or Group Cohort
-      try {
-        const { data: senderProf } = await supabase
-          .from('profiles')
-          .select('display_name')
-          .eq('id', user.id)
-          .maybeSingle()
-
-        const senderName = senderProf?.display_name || user.user_metadata?.full_name || 'Your Partner'
-        const disciplineLabel = inviteDiscipline === 'prayer' ? 'Prayer' : 'Scripture Study'
-        const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
-
-        if (targetGroupId) {
-          const [{ data: grp }, { data: members }] = await Promise.all([
-            (supabase.from('groups') as any)
-              .select('name')
-              .eq('id', targetGroupId)
-              .maybeSingle(),
-            (supabase.from('group_members') as any)
-              .select('user_id')
-              .eq('group_id', targetGroupId)
-              .neq('user_id', user.id),
-          ])
-
-          const groupName = grp?.name || 'Fellowship Group'
-          const memberIds = (members || []).map((m: any) => m.user_id).filter(Boolean)
-
-          if (memberIds.length > 0) {
-            await dispatchServerNotification({
-              supabase,
-              senderId: user.id,
-              senderName,
-              targetUserIds: memberIds,
-              type: 'group_clockin_completed',
-              title: `${senderName} Completed Altar`,
-              message: `🕊️ ${senderName} completed ${actualDurationMinutes}m of ${disciplineLabel} in ${groupName}!`,
-              url: `/group-chat/${targetGroupId}`,
-              icon: 'fire',
-            })
-          }
-        } else if (targetChatRecipient) {
-          await dispatchServerNotification({
-            supabase,
-            senderId: user.id,
-            senderName,
-            targetUserIds: [targetChatRecipient],
-            type: 'buddy_clockin_completed',
-            title: `${senderName} Clocked Out!`,
-            message: `🕊️ ${senderName} completed ${actualDurationMinutes}m of ${disciplineLabel}!${
-              updatedStreak > 0 ? ` Streak: ${updatedStreak} days 🔥` : ''
-            }`,
-            url: `/buddy-chat/${user.id}`,
-            icon: 'fire',
-          })
-        }
-      } catch (endNotifErr) {
-        console.error('Session end notification dispatch note:', endNotifErr)
-      }
-
-      return NextResponse.json({
-        success: true,
-        sessionId: loggedSession?.id,
-        durationMinutes: actualDurationMinutes,
-        durationSeconds: actualDurationSeconds,
-        discipline: inviteDiscipline,
-        isComplete,
-        streakCount: updatedStreak,
-      })
-    }
-
-    // 2. START / SYNC FALLBACKS
+    // =========================================================================
+    // 1. START: Persist active room in live_rooms with server timestamp
+    // =========================================================================
     if (action === 'start') {
-      const now = new Date().toISOString()
-      const startDiscipline = discipline || 'prayer'
-      const startTargetMins = targetMins || 15
-      const disciplineLabel = startDiscipline === 'prayer' ? 'Prayer' : 'Scripture Study'
-      const isGroup = Boolean(body.groupId || body.isGroup)
-      const targetGroupId = body.groupId
+      const startDiscipline: 'prayer' | 'study' = discipline === 'study' ? 'study' : 'prayer'
+      const startTargetMins = Math.max(1, Number(targetMins) || 15)
+      const authoritativeStartedAt =
+        clientStartedAt && Number.isFinite(new Date(clientStartedAt).getTime())
+          ? new Date(clientStartedAt).toISOString()
+          : nowISO
+
+      const resolvedRoomId =
+        liveRoomId ||
+        (groupId
+          ? `group-${groupId}`
+          : recipientId
+          ? `buddy-${[user.id, recipientId].sort().join('_')}`
+          : `room-${user.id}-${nowMs}`)
+
+      // Persist active room to public.live_rooms
+      try {
+        await (supabase.from('live_rooms') as any).upsert(
+          {
+            room_id: resolvedRoomId,
+            group_id: groupId || null,
+            host_id: user.id,
+            discipline: startDiscipline,
+            target_mins: startTargetMins,
+            focus_text: focusText || null,
+            is_active: true,
+            started_at: authoritativeStartedAt,
+            ended_at: null,
+          },
+          { onConflict: 'room_id' }
+        )
+      } catch (roomErr) {
+        console.warn('live_rooms upsert note (non-fatal):', roomErr)
+      }
 
       // Notify buddies or group cohort of live altar session
       if (body.notifyPartners !== false) {
         try {
-          const { data: senderProfile } = await supabase
-            .from('profiles')
-            .select('display_name')
-            .eq('id', user.id)
-            .maybeSingle()
-
-          const senderName = senderProfile?.display_name || user.user_metadata?.full_name || 'Your Buddy'
+          const senderName = await resolveSenderDisplayName(supabase, user)
+          const disciplineLabel = startDiscipline === 'prayer' ? 'Prayer' : 'Scripture Study'
           const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
 
-          if (isGroup && targetGroupId) {
-            // Group Clock-In Start Notification
+          if (isGroup && groupId) {
             const [{ data: grp }, { data: members }] = await Promise.all([
               (supabase.from('groups') as any)
                 .select('name')
-                .eq('id', targetGroupId)
+                .eq('id', groupId)
                 .maybeSingle(),
               (supabase.from('group_members') as any)
                 .select('user_id')
-                .eq('group_id', targetGroupId)
+                .eq('group_id', groupId)
                 .neq('user_id', user.id),
             ])
 
@@ -232,63 +106,54 @@ export async function POST(req: NextRequest) {
                 type: 'group_clockin_started',
                 title: 'Group Altar Started',
                 message: `🔥 ${senderName} started a Group Altar in ${groupName}! Tapped in for ${startTargetMins}m of ${disciplineLabel} — tap to join.`,
-                url: `/group-chat/${targetGroupId}?joinLive=true`,
+                url: `/group-chat/${groupId}?joinLive=true`,
                 icon: 'timer',
               })
             }
+          } else if (recipientId) {
+            await dispatchServerNotification({
+              supabase,
+              senderId: user.id,
+              senderName,
+              targetUserIds: [recipientId],
+              type: 'buddy_clockin_started',
+              title: 'Live Altar Started',
+              message: `🔥 ${senderName} is on the Altar! Tapped in for ${startTargetMins}m of ${disciplineLabel} — tap to join live.`,
+              url: `/buddy-chat/${user.id}?joinLive=true`,
+              icon: 'timer',
+            })
           } else {
-            // 1-on-1 Buddy Clock-In Start Notification
-            const targetRecipientId = body.recipientId
-            if (targetRecipientId) {
-              await dispatchServerNotification({
-                supabase,
-                senderId: user.id,
-                senderName,
-                targetUserIds: [targetRecipientId],
-                type: 'buddy_clockin_started',
-                title: 'Live Altar Started',
-                message: `🔥 ${senderName} is on the Altar! Tapped in for ${startTargetMins}m of ${disciplineLabel} — tap to join live.`,
-                url: `/buddy-chat/${user.id}?joinLive=true`,
-                icon: 'timer',
-              })
-            } else {
-              const { data: buddyRows } = await (supabase
-                .from('buddies') as any)
-                .select('user_id, buddy_id, permissions')
-                .or(`user_id.eq.${user.id},buddy_id.eq.${user.id}`)
-                .eq('status', 'accepted')
+            const { data: buddyRows } = await (supabase.from('buddies') as any)
+              .select('user_id, buddy_id, permissions')
+              .or(`user_id.eq.${user.id},buddy_id.eq.${user.id}`)
+              .eq('status', 'accepted')
 
-              if (buddyRows && buddyRows.length > 0) {
-                const partnerIds = buddyRows
-                  .filter((b: any) => {
-                    const perms = b.permissions || {}
-                    return perms.sendNotificationOnStart !== false
+            if (buddyRows && buddyRows.length > 0) {
+              const partnerIds = buddyRows
+                .filter((b: any) => (b.permissions || {}).sendNotificationOnStart !== false)
+                .map((b: any) => (b.user_id === user.id ? b.buddy_id : b.user_id))
+
+              if (partnerIds.length > 0) {
+                const { data: partnerProfiles } = await (supabase.from('profiles') as any)
+                  .select('id, preferences')
+                  .in('id', partnerIds)
+
+                const allowedIds = (partnerProfiles || [])
+                  .filter((p: any) => p?.preferences?.notifBuddyLiveSessions ?? true)
+                  .map((p: any) => p.id)
+
+                if (allowedIds.length > 0) {
+                  await dispatchServerNotification({
+                    supabase,
+                    senderId: user.id,
+                    senderName,
+                    targetUserIds: allowedIds,
+                    type: 'buddy_clockin_started',
+                    title: 'Live Altar Started',
+                    message: `🔥 ${senderName} is on the Altar! Tapped in for ${startTargetMins}m of ${disciplineLabel} — tap to join live.`,
+                    url: `/buddy-chat/${user.id}?joinLive=true`,
+                    icon: 'timer',
                   })
-                  .map((b: any) => (b.user_id === user.id ? b.buddy_id : b.user_id))
-
-                if (partnerIds.length > 0) {
-                  const { data: partnerProfiles } = await (supabase
-                    .from('profiles') as any)
-                    .select('id, preferences')
-                    .in('id', partnerIds)
-
-                  const allowedIds = (partnerProfiles || [])
-                    .filter((p: any) => (p?.preferences?.notifBuddyLiveSessions ?? true))
-                    .map((p: any) => p.id)
-
-                  if (allowedIds.length > 0) {
-                    await dispatchServerNotification({
-                      supabase,
-                      senderId: user.id,
-                      senderName,
-                      targetUserIds: allowedIds,
-                      type: 'buddy_clockin_started',
-                      title: 'Live Altar Started',
-                      message: `🔥 ${senderName} is on the Altar! Tapped in for ${startTargetMins}m of ${disciplineLabel} — tap to join live.`,
-                      url: `/buddy-chat/${user.id}?joinLive=true`,
-                      icon: 'timer',
-                    })
-                  }
                 }
               }
             }
@@ -300,10 +165,361 @@ export async function POST(req: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        roomId: liveRoomId || `room-${Date.now()}`,
-        startedAt: now,
+        roomId: resolvedRoomId,
+        startedAt: authoritativeStartedAt,
+        serverNow: nowISO,
         targetMins: startTargetMins,
         discipline: startDiscipline,
+        isActive: true,
+      })
+    }
+
+    // =========================================================================
+    // 2. SYNC: Server-Authoritative Wall-Clock Anchor
+    // =========================================================================
+    if (action === 'sync') {
+      let room: any = null
+
+      if (liveRoomId) {
+        const { data } = await (supabase.from('live_rooms') as any)
+          .select('*')
+          .eq('room_id', liveRoomId)
+          .maybeSingle()
+        room = data
+      }
+
+      if (!room && groupId) {
+        const { data } = await (supabase.from('live_rooms') as any)
+          .select('*')
+          .eq('group_id', groupId)
+          .eq('is_active', true)
+          .order('started_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+        room = data
+      }
+
+      // Fallback to invite message metadata if live_rooms row wasn't present
+      let inviteMeta: any = null
+      if (!room && messageId) {
+        const table = isGroup ? 'group_messages' : 'messages'
+        const { data: msg } = await (supabase.from(table) as any)
+          .select('meta, created_at, sender_id')
+          .eq('id', messageId)
+          .maybeSingle()
+        if (msg) {
+          inviteMeta = { ...msg.meta, created_at: msg.created_at, sender_id: msg.sender_id }
+        }
+      }
+
+      const resolvedStartedAt =
+        room?.started_at ||
+        inviteMeta?.startedAt ||
+        inviteMeta?.scheduledAt ||
+        inviteMeta?.created_at ||
+        clientStartedAt ||
+        nowISO
+
+      const resolvedTargetMins = Math.max(
+        1,
+        Number(room?.target_mins || inviteMeta?.durationMins || targetMins || 15)
+      )
+      const resolvedEndedAt = room?.ended_at || inviteMeta?.endedAt || null
+      const startMs = new Date(resolvedStartedAt).getTime()
+      const endMs = resolvedEndedAt ? new Date(resolvedEndedAt).getTime() : null
+      const effectiveNowMs = endMs && endMs < nowMs ? endMs : nowMs
+
+      const elapsedSeconds = Math.max(0, Math.floor((effectiveNowMs - startMs) / 1000))
+      const totalSeconds = resolvedTargetMins * 60
+      const remainingSeconds = Math.max(0, totalSeconds - elapsedSeconds)
+      const isActive =
+        (room ? Boolean(room.is_active) : true) &&
+        !resolvedEndedAt &&
+        elapsedSeconds < totalSeconds
+
+      return NextResponse.json({
+        success: true,
+        roomId: room?.room_id || liveRoomId || null,
+        hostId: room?.host_id || inviteMeta?.sender_id || null,
+        startedAt: resolvedStartedAt,
+        serverNow: nowISO,
+        endedAt: resolvedEndedAt,
+        elapsedSeconds,
+        remainingSeconds,
+        targetMins: resolvedTargetMins,
+        discipline: room?.discipline || inviteMeta?.discipline || discipline || 'prayer',
+        focusText: room?.focus_text || inviteMeta?.focusText || focusText || '',
+        isActive,
+      })
+    }
+
+    // =========================================================================
+    // 3. END: Stamp endedAt, close live_rooms, log accurate session & streak
+    // =========================================================================
+    if (action === 'end') {
+      const shouldEndForAll = isGroup ? Boolean(endForAll) : endForAll !== false
+
+      let inviteStartedAt: string | null = clientStartedAt || null
+      let inviteDurationMins = Math.max(1, Number(targetMins) || 15)
+      let inviteDiscipline: 'prayer' | 'study' = discipline === 'study' ? 'study' : 'prayer'
+      let inviteFocus = focusText || ''
+      let inviteMsgRow: any = null
+
+      // Look up live_rooms anchor first
+      if (liveRoomId) {
+        const { data: room } = await (supabase.from('live_rooms') as any)
+          .select('*')
+          .eq('room_id', liveRoomId)
+          .maybeSingle()
+
+        if (room) {
+          inviteStartedAt = room.started_at || inviteStartedAt
+          inviteDurationMins = Number(room.target_mins) || inviteDurationMins
+          inviteDiscipline = room.discipline === 'study' ? 'study' : 'prayer'
+          inviteFocus = room.focus_text || inviteFocus
+        }
+      }
+
+      // Look up original clockin_invite message so we can anchor time AND stamp meta.endedAt
+      const inviteTable = isGroup ? 'group_messages' : 'messages'
+      if (messageId) {
+        const { data: msg } = await (supabase.from(inviteTable) as any)
+          .select('id, meta, message_type, content, sender_id, created_at')
+          .eq('id', messageId)
+          .maybeSingle()
+        if (msg) inviteMsgRow = msg
+      } else if (isGroup && groupId) {
+        const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString()
+        const { data: recentInvites } = await (supabase.from('group_messages') as any)
+          .select('id, meta, message_type, content, sender_id, created_at')
+          .eq('group_id', groupId)
+          .eq('message_type', 'clockin_invite')
+          .gte('created_at', twoHoursAgo)
+          .order('created_at', { ascending: false })
+          .limit(3)
+        inviteMsgRow = (recentInvites || []).find((m: any) => !m.meta?.endedAt) || null
+      } else if (recipientId) {
+        const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString()
+        const { data: recentInvites } = await (supabase.from('messages') as any)
+          .select('id, meta, message_type, content, sender_id, created_at')
+          .or(
+            `and(sender_id.eq.${user.id},recipient_id.eq.${recipientId}),and(sender_id.eq.${recipientId},recipient_id.eq.${user.id})`
+          )
+          .eq('message_type', 'clockin_invite')
+          .gte('created_at', twoHoursAgo)
+          .order('created_at', { ascending: false })
+          .limit(3)
+        inviteMsgRow = (recentInvites || []).find((m: any) => !m.meta?.endedAt) || null
+      }
+
+      if (inviteMsgRow?.meta) {
+        inviteStartedAt =
+          inviteStartedAt || inviteMsgRow.meta.startedAt || inviteMsgRow.meta.scheduledAt || inviteMsgRow.created_at
+        inviteDurationMins = Number(inviteMsgRow.meta.durationMins) || inviteDurationMins
+        inviteDiscipline = inviteMsgRow.meta.discipline === 'study' ? 'study' : inviteDiscipline
+        inviteFocus = inviteMsgRow.meta.focusText || inviteFocus
+      }
+
+      // Compute authoritative elapsed duration
+      const targetDurationSeconds = inviteDurationMins * 60
+      let startMs: number
+      let rawElapsedSecs: number
+
+      if (inviteStartedAt && Number.isFinite(new Date(inviteStartedAt).getTime())) {
+        startMs = new Date(inviteStartedAt).getTime()
+        rawElapsedSecs = Math.max(0, Math.floor((nowMs - startMs) / 1000))
+      } else if (typeof clientElapsedSeconds === 'number' && clientElapsedSeconds > 0) {
+        rawElapsedSecs = Math.floor(clientElapsedSeconds)
+        startMs = nowMs - rawElapsedSecs * 1000
+      } else {
+        rawElapsedSecs = 60
+        startMs = nowMs - 60000
+      }
+
+      const actualDurationSeconds = Math.min(targetDurationSeconds, Math.max(0, rawElapsedSecs))
+      const actualDurationMinutes = Math.floor(actualDurationSeconds / 60)
+      const isComplete = actualDurationSeconds >= targetDurationSeconds
+
+      // Close live_rooms & stamp meta.endedAt on invite card when ending for all
+      if (shouldEndForAll) {
+        if (liveRoomId) {
+          try {
+            await (supabase.from('live_rooms') as any)
+              .update({ is_active: false, ended_at: nowISO })
+              .eq('room_id', liveRoomId)
+          } catch (roomCloseErr) {
+            console.warn('live_rooms close note:', roomCloseErr)
+          }
+        } else if (isGroup && groupId) {
+          try {
+            await (supabase.from('live_rooms') as any)
+              .update({ is_active: false, ended_at: nowISO })
+              .eq('group_id', groupId)
+              .eq('is_active', true)
+          } catch {}
+        }
+
+        if (inviteMsgRow?.id) {
+          try {
+            const nextMeta = {
+              ...(inviteMsgRow.meta || {}),
+              endedAt: nowISO,
+              actualDurationMinutes,
+            }
+            await (supabase.from(inviteTable) as any)
+              .update({ meta: nextMeta })
+              .eq('id', inviteMsgRow.id)
+          } catch (stampErr) {
+            console.warn('Stamp endedAt on invite card note:', stampErr)
+          }
+        }
+      }
+
+      // Log session to public.sessions for accurate daily target & streak credit (when >= 30s spent)
+      let loggedSession: any = null
+      let updatedStreak = 0
+
+      if (actualDurationSeconds >= 30) {
+        const { data: inserted, error: logErr } = await (supabase.from('sessions') as any)
+          .insert({
+            user_id: user.id,
+            group_id: groupId || null,
+            type: inviteDiscipline,
+            duration_seconds: actualDurationSeconds,
+            target_duration_seconds: targetDurationSeconds,
+            is_complete: isComplete,
+            reflection: inviteFocus || null,
+            started_at: new Date(startMs).toISOString(),
+            ended_at: nowISO,
+          })
+          .select()
+          .single()
+
+        if (logErr) {
+          console.error('Error logging server-validated live session:', logErr)
+        } else {
+          loggedSession = inserted
+        }
+
+        try {
+          updatedStreak = await calculateUserStreak(user.id, supabase)
+          await Promise.allSettled([
+            (supabase.from('user_stats') as any)
+              .update({ current_streak: updatedStreak, updated_at: nowISO })
+              .eq('user_id', user.id),
+            (supabase.from('profiles') as any)
+              .update({ streak_count: updatedStreak })
+              .eq('id', user.id),
+          ])
+        } catch (streakErr) {
+          console.warn('Failed to update streak in live session:', streakErr)
+        }
+      }
+
+      // Persist a system summary message into the proper chat table when ending for all
+      const displayMins = Math.max(1, Math.round(actualDurationSeconds / 60))
+      const disciplineLabel = inviteDiscipline === 'prayer' ? 'Prayer' : 'Scripture Study'
+
+      if (shouldEndForAll && actualDurationSeconds >= 30) {
+        if (isGroup && groupId) {
+          try {
+            await (supabase.from('group_messages') as any).insert({
+              group_id: groupId,
+              sender_id: user.id,
+              content: `Group session ended: Logged ${displayMins}m of ${disciplineLabel}.`,
+              message_type: 'system',
+              meta: {
+                actualDurationMinutes: displayMins,
+                discipline: inviteDiscipline,
+                isComplete,
+                sessionId: loggedSession?.id,
+              },
+            })
+          } catch (sysErr) {
+            console.warn('Group system end message note:', sysErr)
+          }
+        } else if (recipientId) {
+          try {
+            const resolved = await resolveBuddyConnectionAndChat(supabase, user.id, recipientId)
+            await (supabase.from('messages') as any).insert({
+              chat_id: resolved.data?.chatId || null,
+              sender_id: user.id,
+              recipient_id: recipientId,
+              content: `Session ended: Logged ${displayMins}m of ${disciplineLabel}. Credited to daily targets! ✓`,
+              message_type: 'system',
+              meta: {
+                actualDurationMinutes: displayMins,
+                discipline: inviteDiscipline,
+                isComplete,
+                sessionId: loggedSession?.id,
+              },
+            })
+          } catch (sysErr) {
+            console.warn('Buddy system end message note:', sysErr)
+          }
+        }
+      }
+
+      // Dispatch completion notifications when ending for all
+      if (shouldEndForAll && actualDurationSeconds >= 30) {
+        try {
+          const senderName = await resolveSenderDisplayName(supabase, user)
+          const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
+
+          if (isGroup && groupId) {
+            const [{ data: grp }, { data: members }] = await Promise.all([
+              (supabase.from('groups') as any).select('name').eq('id', groupId).maybeSingle(),
+              (supabase.from('group_members') as any)
+                .select('user_id')
+                .eq('group_id', groupId)
+                .neq('user_id', user.id),
+            ])
+
+            const groupName = grp?.name || 'Fellowship Group'
+            const memberIds = (members || []).map((m: any) => m.user_id).filter(Boolean)
+
+            if (memberIds.length > 0) {
+              await dispatchServerNotification({
+                supabase,
+                senderId: user.id,
+                senderName,
+                targetUserIds: memberIds,
+                type: 'group_clockin_completed',
+                title: `${senderName} Completed Altar`,
+                message: `🕊️ ${senderName} completed ${displayMins}m of ${disciplineLabel} in ${groupName}!`,
+                url: `/group-chat/${groupId}`,
+                icon: 'fire',
+              })
+            }
+          } else if (recipientId) {
+            await dispatchServerNotification({
+              supabase,
+              senderId: user.id,
+              senderName,
+              targetUserIds: [recipientId],
+              type: 'buddy_clockin_completed',
+              title: `${senderName} Clocked Out!`,
+              message: `🕊️ ${senderName} completed ${displayMins}m of ${disciplineLabel}!${
+                updatedStreak > 0 ? ` Streak: ${updatedStreak} days 🔥` : ''
+              }`,
+              url: `/buddy-chat/${user.id}`,
+              icon: 'fire',
+            })
+          }
+        } catch (endNotifErr) {
+          console.error('Session end notification dispatch note:', endNotifErr)
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        sessionId: loggedSession?.id || null,
+        durationMinutes: actualDurationMinutes,
+        durationSeconds: actualDurationSeconds,
+        discipline: inviteDiscipline,
+        isComplete,
+        streakCount: updatedStreak,
+        endedAt: shouldEndForAll ? nowISO : null,
       })
     }
 

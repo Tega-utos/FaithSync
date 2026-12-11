@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState, useEffect, useRef } from 'react'
-import { useParams, useRouter } from 'next/navigation'
+import { useParams, useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import {
   CaretLeft,
@@ -62,7 +62,7 @@ interface GroupChatMessage {
   sender_name: string
   sender_initial: string
   content: string
-  message_type: 'text' | 'system' | 'clockin_invite'
+  message_type: 'text' | 'system' | 'clockin_invite' | 'image' | 'scripture'
   meta?: {
     discipline?: 'prayer' | 'study'
     durationMins?: number
@@ -70,8 +70,16 @@ interface GroupChatMessage {
     scheduledAt?: string
     isScheduled?: boolean
     startedAt?: string
+    endedAt?: string
   }
   created_at: string
+}
+
+function mergeGroupServerMessages(prev: GroupChatMessage[], fresh: GroupChatMessage[]): GroupChatMessage[] {
+  const freshIds = new Set(fresh.map((m) => m.id))
+  const inFlight = prev.filter((m) => m.id.startsWith('temp-') && !freshIds.has(m.id))
+  if (inFlight.length === 0) return fresh
+  return [...fresh, ...inFlight]
 }
 
 interface Participant {
@@ -95,6 +103,7 @@ import {
   sendGroupMessage,
   subscribeToGroupMessages,
   broadcastGroupLiveState,
+  broadcastGroupLiveNudge,
 } from '@/features/groups/services/groupService'
 import { ScripturePicker, ScriptureSelection } from '@/components/scripture/ScripturePicker'
 import { getVerse } from '@/lib/scripture'
@@ -104,9 +113,12 @@ import { useWebRTCAudio } from '@/hooks/useWebRTCAudio'
 export default function GroupChatPage() {
   const params = useParams()
   const router = useRouter()
+  const searchParams = useSearchParams()
   const groupId = params?.groupId as string
+  const joinLiveParam = searchParams?.get('joinLive') === 'true'
 
   const messagesEndRef = useRef<HTMLDivElement>(null)
+  const autoJoinedLiveRef = useRef(false)
 
   const [loading, setLoading] = useState(true)
   const [currentUser, setCurrentUser] = useState<any>(null)
@@ -164,7 +176,7 @@ export default function GroupChatPage() {
   const [schedulePreset, setSchedulePreset] = useState<'tomorrow_6am' | 'tomorrow_7am' | 'today_8pm' | 'custom'>('tomorrow_6am')
   const [customScheduledTime, setCustomScheduledTime] = useState('')
 
-  // Live Cohort Overlay State (Multi-Peer WebRTC Voice Devotion Room)
+  // Live Cohort Overlay State (Multi-Peer WebRTC Voice Devotion Room + Server-Anchored Wall-Clock)
   const [isLiveOverlayOpen, setIsLiveOverlayOpen] = useState(false)
   const [isHostUser, setIsHostUser] = useState(false)
   const [liveDiscipline, setLiveDiscipline] = useState<'prayer' | 'study'>('study')
@@ -172,6 +184,12 @@ export default function GroupChatPage() {
   const [liveTargetMins, setLiveTargetMins] = useState(30)
   const [liveFocusText, setLiveFocusText] = useState('Hebrews 11 - Faith & Endurance')
   const [liveTimelineSegments, setLiveTimelineSegments] = useState<TimelineSegment[]>([])
+  const [liveStartedAtMs, setLiveStartedAtMs] = useState<number | null>(null)
+  const [activeLiveMessageId, setActiveLiveMessageId] = useState<string | null>(null)
+  const [hasReachedLiveTarget, setHasReachedLiveTarget] = useState(false)
+  const targetChimePlayedRef = useRef(false)
+  const [floatingNudges, setFloatingNudges] = useState<FloatingNudge[]>([])
+  const [totalNudgesCount, setTotalNudgesCount] = useState(0)
 
   // Multi-Peer WebRTC Audio Engine for Group Devotion Room
   const {
@@ -351,20 +369,38 @@ export default function GroupChatPage() {
         setTimeout(() => setToastMessage(null), 3500)
       } else if (payload?.event === 'group_live_end') {
         setIsGroupLive(false)
-        setToastMessage('The group live session ended.')
-        setTimeout(() => setToastMessage(null), 3000)
+        setIsLiveOverlayOpen(false)
+        setActiveLiveMessageId(null)
+        setLiveStartedAtMs(null)
+        setToastMessage('The host ended the group live session.')
+        setTimeout(() => setToastMessage(null), 3500)
+      } else if (payload?.event === 'group_live_nudge' && payload?.payload) {
+        const incoming = payload.payload as { id: string; senderId?: string; senderName: string; emoji: string; text: string }
+        if (incoming.senderId && incoming.senderId === currentUser?.id) return
+        setFloatingNudges((prev) => {
+          if (prev.some((n) => n.id === incoming.id)) return prev
+          return [...prev, { id: incoming.id, senderName: incoming.senderName, emoji: incoming.emoji, text: incoming.text }]
+        })
+        setTotalNudgesCount((c) => c + 1)
+        setTimeout(() => {
+          setFloatingNudges((prev) => prev.filter((n) => n.id !== incoming.id))
+        }, 3500)
+        return
+      } else if (payload?.event === 'new_message' && payload?.payload?.message) {
+        const incoming = payload.payload.message as GroupChatMessage
+        setMessages((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]))
       }
 
       const updated = await fetchGroupMessages(groupId)
-      setMessages(updated as any)
+      setMessages((prev) => mergeGroupServerMessages(prev, updated as any))
     })
 
     return () => {
       unsubscribe()
     }
-  }, [groupId])
+  }, [groupId, currentUser?.id])
 
-  // Smart 3-second active polling fallback for 100% group synchronization
+  // Smart 3-second active polling fallback for 100% group synchronization (preserves in-flight optimistic messages)
   useEffect(() => {
     if (!groupId) return
 
@@ -373,8 +409,12 @@ export default function GroupChatPage() {
         const fresh = await fetchGroupMessages(groupId)
         if (fresh && Array.isArray(fresh)) {
           setMessages((prev) => {
-            if (fresh.length !== prev.length || (fresh.length > 0 && fresh[fresh.length - 1]?.id !== prev[prev.length - 1]?.id)) {
-              return fresh as any
+            const merged = mergeGroupServerMessages(prev, fresh as any)
+            if (
+              merged.length !== prev.length ||
+              (merged.length > 0 && merged[merged.length - 1]?.id !== prev[prev.length - 1]?.id)
+            ) {
+              return merged
             }
             return prev
           })
@@ -389,18 +429,106 @@ export default function GroupChatPage() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  // Live Timer
+  // Server-Anchored Wall-Clock Live Timer (survives tab switches, completes cleanly at target)
   useEffect(() => {
-    let interval: any = null
-    if (isLiveOverlayOpen) {
-      interval = setInterval(() => {
-        setLiveDurationSecs((prev) => prev + 1)
-      }, 1000)
-    } else {
-      clearInterval(interval)
+    if (!isLiveOverlayOpen) {
+      targetChimePlayedRef.current = false
+      setHasReachedLiveTarget(false)
+      return
     }
-    return () => clearInterval(interval)
-  }, [isLiveOverlayOpen])
+
+    const anchorMs = liveStartedAtMs ?? Date.now()
+    const totalTargetSecs = Math.max(60, liveTargetMins * 60)
+
+    const syncTick = () => {
+      const elapsed = Math.max(0, Math.floor((Date.now() - anchorMs) / 1000))
+      const clamped = Math.min(elapsed, totalTargetSecs)
+      setLiveDurationSecs(clamped)
+      if (elapsed >= totalTargetSecs) {
+        setHasReachedLiveTarget(true)
+        if (!targetChimePlayedRef.current) {
+          targetChimePlayedRef.current = true
+          playChime()
+        }
+      }
+    }
+
+    syncTick()
+    const interval = setInterval(syncTick, 1000)
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') syncTick()
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [isLiveOverlayOpen, liveStartedAtMs, liveTargetMins])
+
+  // Real-time Group Cohort Presence Channel (populates live participants grid)
+  useEffect(() => {
+    if (!isLiveOverlayOpen || !currentUser || !groupId) {
+      setParticipants([])
+      return
+    }
+
+    const supabase = createClient()
+    const myName =
+      currentUser.user_metadata?.full_name ||
+      currentUser.user_metadata?.display_name ||
+      'Member'
+
+    const presenceChannel = supabase.channel(`group_live_presence_${groupId}`, {
+      config: { presence: { key: currentUser.id } },
+    })
+
+    const syncParticipants = () => {
+      const state = presenceChannel.presenceState()
+      const list: Participant[] = []
+      Object.entries(state).forEach(([key, metas]: [string, any]) => {
+        const meta = Array.isArray(metas) ? metas[0] : metas
+        const pName = meta?.name || 'Member'
+        list.push({
+          id: key === currentUser.id ? 'me' : key,
+          name: pName,
+          initial: (meta?.initial || pName.charAt(0) || 'M').toUpperCase(),
+          isHost: Boolean(meta?.isHost),
+          isSpeaking: false,
+          isMuted: false,
+        })
+      })
+      setParticipants(list)
+    }
+
+    presenceChannel
+      .on('presence', { event: 'sync' }, syncParticipants)
+      .on('presence', { event: 'join' }, ({ key, newPresences }) => {
+        syncParticipants()
+        if (key !== currentUser.id) {
+          const joinedName = (newPresences as any)?.[0]?.name || 'A member'
+          setToastMessage(`${joinedName} joined the live cohort! 🤝`)
+          setTimeout(() => setToastMessage(null), 2500)
+        }
+      })
+      .on('presence', { event: 'leave' }, syncParticipants)
+      .subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          await presenceChannel.track({
+            userId: currentUser.id,
+            name: myName,
+            initial: myName.charAt(0).toUpperCase(),
+            isHost: isHostUser,
+            joinedAt: new Date().toISOString(),
+          })
+        }
+      })
+
+    return () => {
+      presenceChannel.untrack()
+      supabase.removeChannel(presenceChannel)
+    }
+  }, [isLiveOverlayOpen, currentUser, groupId, isHostUser])
 
   // Send Chat Message (Optimistic UI with Rollback)
   const handleSendMessage = async (e: React.FormEvent) => {
@@ -606,35 +734,96 @@ export default function GroupChatPage() {
     return () => clearInterval(timer)
   }, [])
 
-  // Join Active Group Session from Chat Bubble (Hostless Sync)
-  const handleJoinGroupSession = (msg: GroupChatMessage) => {
+  // Join Active Group Session from Chat Bubble (Server-Anchored Sync)
+  const handleJoinGroupSession = async (msg: GroupChatMessage) => {
     const discipline = msg.meta?.discipline || 'study'
     const duration = msg.meta?.durationMins || 30
     const focus = msg.meta?.focusText || 'Hebrews 11 - Faith & Endurance'
     const segments = (msg.meta as any)?.timelineSegments || []
+    const endedAt = msg.meta?.endedAt
 
     const targetStartTime = msg.meta?.scheduledAt
       ? new Date(msg.meta.scheduledAt).getTime()
       : msg.meta?.startedAt
       ? new Date(msg.meta.startedAt).getTime()
-      : Date.now()
+      : new Date(msg.created_at).getTime()
 
-    const elapsedSeconds = Math.max(0, Math.floor((Date.now() - targetStartTime) / 1000))
-    const totalDurationSecs = duration * 60
-
-    if (elapsedSeconds >= totalDurationSecs) {
-      alert('This group cohort session has already ended.')
+    if (endedAt || getDevotionState(targetStartTime, duration, endedAt) === 'completed') {
+      setToastMessage('This group cohort session has already ended.')
+      setTimeout(() => setToastMessage(null), 3000)
       return
     }
 
+    const elapsedSeconds = Math.max(0, Math.floor((Date.now() - targetStartTime) / 1000))
+
+    setActiveLiveMessageId(msg.id)
     setLiveDiscipline(discipline)
     setLiveTargetMins(duration)
     setLiveFocusText(focus)
     setLiveTimelineSegments(segments)
+    setLiveStartedAtMs(targetStartTime)
     setLiveDurationSecs(elapsedSeconds)
+    setHasReachedLiveTarget(false)
     setIsLiveOverlayOpen(true)
     playChime()
+
+    try {
+      const supabase = createClient()
+      const { data: { session } } = await supabase.auth.getSession()
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
+
+      const syncRes = await fetch('/api/session/live', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: 'sync',
+          liveRoomId: `group-${groupId}`,
+          groupId,
+          isGroup: true,
+          messageId: msg.id,
+          startedAt: msg.meta?.startedAt || msg.created_at,
+          targetMins: duration,
+        }),
+      })
+      const syncData = await syncRes.json()
+      if (syncData?.success) {
+        if (syncData.isActive === false) {
+          setIsLiveOverlayOpen(false)
+          setToastMessage('This group cohort session has already ended.')
+          setTimeout(() => setToastMessage(null), 3000)
+          return
+        }
+        if (typeof syncData.elapsedSeconds === 'number') {
+          setLiveStartedAtMs(Date.now() - syncData.elapsedSeconds * 1000)
+          setLiveDurationSecs(syncData.elapsedSeconds)
+        }
+      }
+    } catch {}
   }
+
+  // Find latest active live cohort invite (respecting meta.endedAt)
+  const latestLiveSession = [...messages].reverse().find((m) => {
+    if (m.message_type !== 'clockin_invite' || !m.meta) return false
+    const durationMins = Number(m.meta.durationMins) || 30
+    const startVal = m.meta.startedAt || m.created_at
+    return getDevotionState(startVal, durationMins, m.meta.endedAt) === 'live'
+  })
+
+  // Keep header LIVE badge synced with active cohort invite
+  useEffect(() => {
+    setIsGroupLive(Boolean(latestLiveSession))
+  }, [latestLiveSession])
+
+  // Auto-join Live Group Cohort when arriving via ?joinLive=true from /sync or push notification
+  useEffect(() => {
+    if (!joinLiveParam || autoJoinedLiveRef.current || loading || !currentUser) return
+
+    if (latestLiveSession) {
+      autoJoinedLiveRef.current = true
+      handleJoinGroupSession(latestLiveSession)
+    }
+  }, [joinLiveParam, loading, latestLiveSession, currentUser])
 
   // Setup Timer & Send Group Clock-In Invite (Instant or Scheduled)
   const handleSendGroupClockInInvite = async () => {
@@ -703,11 +892,14 @@ export default function GroupChatPage() {
 
     // 2. If instant live devotion, open live room overlay immediately for creator
     if (!isScheduleEnabled) {
+      const startMs = new Date(metaObj.startedAt).getTime()
       setLiveDiscipline(inviteDiscipline)
       setLiveTargetMins(totalDuration)
       setLiveFocusText(metaObj.focusText)
       setLiveTimelineSegments(metaObj.timelineSegments)
+      setLiveStartedAtMs(startMs)
       setLiveDurationSecs(0)
+      setHasReachedLiveTarget(false)
       setIsLiveOverlayOpen(true)
       playChime()
     }
@@ -719,10 +911,13 @@ export default function GroupChatPage() {
     )
     setTimeout(() => setToastMessage(null), 3000)
 
+    let savedInviteId: string | null = null
     try {
       const sent = await sendGroupMessage(groupId, contentText, 'clockin_invite', metaObj)
       if (sent) {
+        savedInviteId = sent.id
         setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+        if (!isScheduleEnabled) setActiveLiveMessageId(sent.id)
       }
 
       if (currentUser && !isScheduleEnabled) {
@@ -732,43 +927,44 @@ export default function GroupChatPage() {
       console.log('Send group invite note:', err)
     }
 
-    try {
-      await fetch('/api/session/live', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'start',
-          liveRoomId: roomId,
-          discipline: inviteDiscipline,
-          targetMins: inviteDuration,
-          focusText: inviteFocus.trim() || 'Hebrews 11 - Faith & Endurance',
-          isGroup: true,
-        }),
-      })
+    if (!isScheduleEnabled) {
+      try {
+        const supabase = createClient()
+        const { data: { session } } = await supabase.auth.getSession()
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+        if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
 
-      await fetch('/api/notifications/push', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'send',
-          groupId,
-          type: 'wave',
-          title: `Live ${groupName} Cohort`,
-          message: `${myName} ${isScheduleEnabled ? 'scheduled a session' : 'started a live session'} in ${groupName}!`,
-          url: `/group-chat/${groupId}`,
-        }),
-      })
-    } catch (err) {
-      console.log('Group clockin API note:', err)
+        await fetch('/api/session/live', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'start',
+            liveRoomId: `group-${groupId}`,
+            groupId,
+            messageId: savedInviteId,
+            discipline: inviteDiscipline,
+            targetMins: totalDuration,
+            focusText: metaObj.focusText || 'Hebrews 11 - Faith & Endurance',
+            startedAt: metaObj.startedAt,
+            isGroup: true,
+          }),
+        })
+      } catch (err) {
+        console.log('Group clockin API note:', err)
+      }
     }
   }
 
-  // Send Floating Nudge reaction
+  // Send Floating Nudge reaction (local + Realtime broadcast to cohort)
   const handleSendLiveNudge = (emoji: string, text: string) => {
-    const nudgeId = `fn-${Date.now()}`
+    const nudgeId = `fn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    const senderName =
+      currentUser?.user_metadata?.full_name ||
+      currentUser?.user_metadata?.display_name ||
+      'Member'
     const newNudge: FloatingNudge = {
       id: nudgeId,
-      senderName: currentUser?.user_metadata?.full_name || 'Member',
+      senderName,
       emoji,
       text,
     }
@@ -776,41 +972,70 @@ export default function GroupChatPage() {
     setFloatingNudges((prev) => [...prev, newNudge])
     setTotalNudgesCount((c) => c + 1)
 
+    if (currentUser) {
+      broadcastGroupLiveNudge(groupId, {
+        id: nudgeId,
+        senderId: currentUser.id,
+        senderName,
+        emoji,
+        text,
+      })
+    }
+
     setTimeout(() => {
       setFloatingNudges((prev) => prev.filter((n) => n.id !== nudgeId))
     }, 3500)
   }
 
-  // End Live Session & Log to Personal Targets
+  // End Live Session: Host ends for all & stamps endedAt; Member saves own progress without closing room
   const handleEndLiveSession = async () => {
     setIsLiveOverlayOpen(false)
-    setIsGroupLive(false)
+    const endForAll = isHostUser
 
-    if (currentUser) {
-      broadcastGroupLiveState(groupId, currentUser.id, 'end')
-    }
-
-    if (isHostUser) {
+    if (endForAll) {
+      setIsGroupLive(false)
+      if (currentUser) {
+        broadcastGroupLiveState(groupId, currentUser.id, 'end')
+      }
       setIsSessionCompleteScreen(true)
     }
 
     try {
-      const roomId = `group-${groupId}`
-      // Persist Completed Devotion Session via Server-Validated Live Endpoint
+      const supabase = createClient()
+      const { data: { session } } = await supabase.auth.getSession()
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
+
       await fetch('/api/session/live', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           action: 'end',
-          liveRoomId: roomId,
+          liveRoomId: `group-${groupId}`,
+          groupId,
+          isGroup: true,
+          messageId: activeLiveMessageId,
           discipline: liveDiscipline,
+          startedAt: liveStartedAtMs ? new Date(liveStartedAtMs).toISOString() : undefined,
           elapsedSeconds: liveDurationSecs,
           targetMins: liveTargetMins,
           focusText: `Group Devotion: ${groupName} - ${liveFocusText}`,
+          endForAll,
         }),
       })
     } catch (err) {
       console.error('Failed to log group session via API:', err)
+    }
+
+    setActiveLiveMessageId(null)
+    setLiveStartedAtMs(null)
+
+    const refreshed = await fetchGroupMessages(groupId)
+    setMessages((prev) => mergeGroupServerMessages(prev, refreshed as any))
+
+    if (!endForAll) {
+      setToastMessage(`Saved ${Math.max(1, Math.round(liveDurationSecs / 60))}m to your daily targets! ✓`)
+      setTimeout(() => setToastMessage(null), 3500)
     }
   }
 
@@ -979,6 +1204,40 @@ export default function GroupChatPage() {
         </div>
       </div>
 
+      {/* 1.5 Pinned Live Group Cohort Banner */}
+      {latestLiveSession && (
+        <div className="px-4 py-3 bg-gradient-to-r from-amber-500/15 via-[#FBBF24]/20 to-amber-500/15 dark:from-amber-950/40 dark:via-amber-900/40 dark:to-amber-950/40 border-b border-[#FBBF24]/40 flex items-center justify-between shrink-0 animate-in fade-in z-10">
+          <div className="flex items-center gap-2.5 truncate flex-1 min-w-0">
+            <span className="relative flex h-3 w-3 shrink-0">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+              <span className="relative inline-flex rounded-full h-3 w-3 bg-emerald-500" />
+            </span>
+            <div className="truncate">
+              <p className="text-xs font-black text-text-primary truncate flex items-center gap-1.5">
+                <span>Live Cohort Active</span>
+                <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 capitalize bg-amber-200/60 dark:bg-amber-900/60 px-1.5 py-0.5 rounded">
+                  {latestLiveSession.meta?.discipline || 'study'} ({latestLiveSession.meta?.durationMins || 30}m)
+                </span>
+              </p>
+              {latestLiveSession.meta?.focusText && (
+                <p className="text-[10px] text-text-secondary truncate italic">
+                  &ldquo;{latestLiveSession.meta.focusText}&rdquo;
+                </p>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => handleJoinGroupSession(latestLiveSession)}
+            className="px-4 py-1.5 rounded-full bg-[#FBBF24] hover:bg-[#f5b318] text-[#1A1610] font-black text-xs shadow-sm flex items-center gap-1.5 shrink-0 active:scale-95 transition-all cursor-pointer"
+          >
+            <Play size={13} weight="fill" />
+            <span>{isLiveOverlayOpen ? 'View Cohort' : 'Join Cohort'}</span>
+          </button>
+        </div>
+      )}
+
       {/* 2. The Feed (Message Types: Standard Texts with Avatars & System Updates) */}
       <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
         {messages.length === 0 && (
@@ -1009,8 +1268,9 @@ export default function GroupChatPage() {
             const durationMs = durationMins * 60 * 1000
             const now = currentTimeTick
 
-            // Single source of truth devotion state
-            const devotionState = getDevotionState(targetStartTime, durationMins)
+            // Single source of truth devotion state (respects server-stamped endedAt)
+            const endedAt = msg.meta?.endedAt
+            const devotionState = getDevotionState(targetStartTime, durationMins, endedAt)
             const isScheduledInFuture = devotionState === 'scheduled'
             const isLiveNow = devotionState === 'live'
             const isExpired = devotionState === 'completed'
@@ -2022,7 +2282,7 @@ export default function GroupChatPage() {
                   className="py-1.5 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-1 shadow-md transition-all cursor-pointer"
                 >
                   <Square size={14} weight="fill" />
-                  <span>{isHostUser ? 'End For All' : 'Leave Early'}</span>
+                  <span>{isHostUser ? 'End For All' : 'Finish & Save'}</span>
                 </button>
               </div>
             </div>
@@ -2053,12 +2313,12 @@ export default function GroupChatPage() {
                     cx="100"
                     cy="100"
                     r="90"
-                    stroke="#FBBF24"
+                    stroke={hasReachedLiveTarget ? '#10B981' : '#FBBF24'}
                     className="transition-all duration-1000"
                     strokeWidth="8"
                     strokeDasharray={DASH_ARRAY}
                     strokeDashoffset={
-                      DASH_ARRAY - ((liveDurationSecs % (liveTargetMins * 60)) / (liveTargetMins * 60)) * DASH_ARRAY
+                      DASH_ARRAY - Math.min(1, liveDurationSecs / Math.max(1, liveTargetMins * 60)) * DASH_ARRAY
                     }
                     strokeLinecap="round"
                     fill="transparent"
@@ -2069,8 +2329,12 @@ export default function GroupChatPage() {
                   <span className="text-3xl sm:text-4xl font-extrabold font-mono-tabular tracking-tight">
                     {liveFormatted}
                   </span>
-                  <span className="text-xs font-black uppercase tracking-widest text-[#FBBF24] mt-1 capitalize">
-                    {liveDiscipline}
+                  <span
+                    className={`text-xs font-black uppercase tracking-widest mt-1 capitalize ${
+                      hasReachedLiveTarget ? 'text-emerald-400' : 'text-[#FBBF24]'
+                    }`}
+                  >
+                    {hasReachedLiveTarget ? 'Target Reached ✓' : liveDiscipline}
                   </span>
                   <span className="text-[10px] text-slate-400 font-mono-tabular">
                     Target: {liveTargetMins}m
@@ -2117,8 +2381,49 @@ export default function GroupChatPage() {
               )}
             </div>
 
-            {/* Bottom Bar: Live WebRTC Microphone Toggle & Exit */}
-            <div className="flex items-center justify-center gap-3">
+            {/* Floating Live Encouragement Nudges */}
+            {floatingNudges.length > 0 && (
+              <div className="pointer-events-none fixed bottom-28 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-1.5">
+                {floatingNudges.slice(-4).map((nudge) => (
+                  <div
+                    key={nudge.id}
+                    className="px-3.5 py-1.5 rounded-full bg-[#1E1B16]/90 border border-[#FBBF24]/45 text-white text-xs font-bold flex items-center gap-1.5 shadow-lg animate-in fade-in slide-in-from-bottom-2 duration-200"
+                  >
+                    <span>{nudge.emoji}</span>
+                    <span className="text-[#FBBF24]">{nudge.senderName}:</span>
+                    <span>{nudge.text}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Bottom Bar: Live Encouragement Reactions, WebRTC Mic & Exit */}
+            <div className="flex flex-col items-center gap-3">
+              <div className="flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSendLiveNudge('🙏', 'Praying with you!')}
+                  className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-bold text-white transition-all active:scale-95 cursor-pointer"
+                >
+                  🙏 Praying
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSendLiveNudge('🔥', 'Amen!')}
+                  className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-bold text-white transition-all active:scale-95 cursor-pointer"
+                >
+                  🔥 Amen
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSendLiveNudge('🙌', 'Keep going!')}
+                  className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-bold text-white transition-all active:scale-95 cursor-pointer"
+                >
+                  🙌 Keep Going
+                </button>
+              </div>
+
+              <div className="flex items-center justify-center gap-3">
               {/* Microphone Toggle Button */}
               <button
                 type="button"
@@ -2148,11 +2453,22 @@ export default function GroupChatPage() {
               <button
                 type="button"
                 onClick={handleEndLiveSession}
-                className="py-3 px-5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-2 shadow-lg active:scale-95 transition-all cursor-pointer"
+                className={`py-3 px-5 rounded-2xl font-bold text-xs flex items-center gap-2 shadow-lg active:scale-95 transition-all cursor-pointer ${
+                  hasReachedLiveTarget
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                    : 'bg-rose-600 hover:bg-rose-700 text-white'
+                }`}
               >
                 <Square size={14} weight="fill" />
-                <span>{isHostUser ? 'End Session' : 'Leave Early'}</span>
+                <span>
+                  {isHostUser
+                    ? 'End For All'
+                    : hasReachedLiveTarget
+                    ? 'Complete & Save'
+                    : 'Finish & Save'}
+                </span>
               </button>
+              </div>
             </div>
           </div>
         )
