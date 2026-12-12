@@ -87,8 +87,28 @@ CREATE POLICY "notifications_delete_own"
   TO authenticated
   USING (user_id = auth.uid());
 
--- 3. Ensure push_subscriptions supports both auth_key and auth, and add SECURITY DEFINER RPC
+-- 3. Ensure push_subscriptions table exists with both auth_key and auth, plus SECURITY DEFINER RPC
 --    so server routes can deliver Web Push to recipients without relaxing table RLS
+CREATE TABLE IF NOT EXISTS public.push_subscriptions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  endpoint TEXT NOT NULL,
+  p256dh TEXT NOT NULL,
+  auth_key TEXT,
+  auth TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+  CONSTRAINT uq_user_endpoint UNIQUE (user_id, endpoint)
+);
+
+ALTER TABLE public.push_subscriptions ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "users manage their own subscriptions" ON public.push_subscriptions;
+CREATE POLICY "users manage their own subscriptions"
+  ON public.push_subscriptions FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
 ALTER TABLE public.push_subscriptions ADD COLUMN IF NOT EXISTS auth_key TEXT;
 ALTER TABLE public.push_subscriptions ADD COLUMN IF NOT EXISTS auth TEXT;
 
@@ -157,7 +177,20 @@ CREATE POLICY "group_messages_update_auth"
     )
   );
 
--- 5. Ensure live_rooms allows authenticated participants to start/sync/end rooms cleanly
+-- 5. Ensure live_rooms table exists & allows authenticated participants to start/sync/end rooms cleanly
+CREATE TABLE IF NOT EXISTS public.live_rooms (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  room_id TEXT NOT NULL UNIQUE,
+  group_id UUID REFERENCES public.groups(id) ON DELETE CASCADE,
+  host_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  discipline TEXT NOT NULL CHECK (discipline IN ('prayer', 'study')),
+  target_mins INTEGER NOT NULL DEFAULT 30,
+  focus_text TEXT,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+  ended_at TIMESTAMPTZ
+);
+
 ALTER TABLE public.live_rooms ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Live rooms viewable by authenticated users" ON public.live_rooms;
