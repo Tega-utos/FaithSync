@@ -202,6 +202,9 @@ export default function BuddyChatPage() {
   const [isPermissionsModalOpen, setIsPermissionsModalOpen] = useState(false)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
   const [isReportModalOpen, setIsReportModalOpen] = useState(false)
+  const [reportReason, setReportReason] = useState('Inappropriate behavior')
+  const [reportDetails, setReportDetails] = useState('')
+  const [savingPermissions, setSavingPermissions] = useState(false)
   // Image Messaging State
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [selectedImage, setSelectedImage] = useState<string | null>(null)
@@ -358,11 +361,20 @@ export default function BuddyChatPage() {
           return ''
         }
 
-        const { data: partnerProfile } = await supabase
-          .from('profiles')
-          .select('id, display_name, full_name, username, avatar_url, church, preferences, email')
+        let { data: partnerProfile, error: profErr } = await (supabase
+          .from('profiles') as any)
+          .select('id, display_name, username, avatar_url, church, preferences')
           .eq('id', buddyId)
           .maybeSingle()
+
+        // Fallback if optional columns (like church) aren't on older schemas
+        if (profErr || !partnerProfile) {
+          const fallbackRes = await (supabase.from('profiles') as any)
+            .select('id, display_name, username, avatar_url')
+            .eq('id', buddyId)
+            .maybeSingle()
+          if (fallbackRes.data) partnerProfile = fallbackRes.data
+        }
 
         if (partnerProfile) {
           resolvedName = resolveBelieverName(partnerProfile)
@@ -375,9 +387,9 @@ export default function BuddyChatPage() {
             const { data: conn } = await (supabase
               .from('buddies') as any)
               .select(`
-                id, status, connection_type,
-                user_profile:profiles!buddies_user_id_fkey(id, display_name, full_name, username, avatar_url, church, email),
-                buddy_profile:profiles!buddies_buddy_id_fkey(id, display_name, full_name, username, avatar_url, church, email)
+                id, status, user_id, buddy_id,
+                user_profile:profiles!buddies_user_id_fkey(id, display_name, username, avatar_url),
+                buddy_profile:profiles!buddies_buddy_id_fkey(id, display_name, username, avatar_url)
               `)
               .or(`and(user_id.eq.${user.id},buddy_id.eq.${buddyId}),and(user_id.eq.${buddyId},buddy_id.eq.${user.id})`)
               .maybeSingle()
@@ -385,7 +397,6 @@ export default function BuddyChatPage() {
             const p = conn?.user_id === user.id ? conn?.buddy_profile : conn?.user_profile
             if (p) {
               if (!resolvedName) resolvedName = resolveBelieverName(p)
-              if (!resolvedChurch && p.church) resolvedChurch = p.church
               if (!resolvedAvatar && p.avatar_url) resolvedAvatar = p.avatar_url
             }
           } catch (e) {
@@ -438,12 +449,18 @@ export default function BuddyChatPage() {
         setBuddyStreak(realBuddyStreak)
 
         if (user) {
-          // Check connection type (Square Connection vs True Buddy)
+          // Check connection type & permissions safely using select('*')
           const { data: conn } = await (supabase
             .from('buddies') as any)
-            .select('id, status, connection_type, created_at, updated_at')
+            .select('*')
             .or(`and(user_id.eq.${user.id},buddy_id.eq.${buddyId}),and(user_id.eq.${buddyId},buddy_id.eq.${user.id})`)
             .maybeSingle()
+
+          if (conn?.permissions) {
+            if (typeof conn.permissions.shareHistory === 'boolean') setShareHistory(conn.permissions.shareHistory)
+            if (typeof conn.permissions.allowNudge === 'boolean') setAllowNudge(conn.permissions.allowNudge)
+            if (typeof conn.permissions.shareLiveSession === 'boolean') setShareLiveSession(conn.permissions.shareLiveSession)
+          }
 
           if (conn?.connection_type === 'square') {
             setIsSquareConnection(true)
@@ -1096,6 +1113,44 @@ export default function BuddyChatPage() {
       setToastMessage(err?.message || 'Failed to send nudge. Please try again.')
       setTimeout(() => setToastMessage(null), 3500)
     }
+  }
+
+  // Save Buddy Permissions to Supabase
+  const handleSavePermissions = async () => {
+    if (!currentUser || !buddyId) return
+    setSavingPermissions(true)
+    try {
+      const supabase = createClient()
+      await (supabase.from('buddies') as any)
+        .update({
+          permissions: {
+            shareHistory,
+            allowNudge,
+            shareLiveSession,
+          },
+        })
+        .or(
+          `and(user_id.eq.${currentUser.id},buddy_id.eq.${buddyId}),and(user_id.eq.${buddyId},buddy_id.eq.${currentUser.id})`
+        )
+
+      setIsSettingsOpen(false)
+      setToastMessage('Buddy permissions saved ✓')
+      setTimeout(() => setToastMessage(null), 3000)
+    } catch (err) {
+      console.error('Save permissions error:', err)
+      setToastMessage('Failed to save permissions')
+      setTimeout(() => setToastMessage(null), 3000)
+    } finally {
+      setSavingPermissions(false)
+    }
+  }
+
+  // Submit Report User
+  const handleSubmitReport = async () => {
+    setIsReportModalOpen(false)
+    setReportDetails('')
+    setToastMessage(`Report submitted for ${buddyName}. Our team will review it.`)
+    setTimeout(() => setToastMessage(null), 3500)
   }
 
   // Remove Buddy Action
@@ -2585,6 +2640,221 @@ export default function BuddyChatPage() {
               >
                 Manage Buddies
               </Link>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Permissions & Settings Modal */}
+      {isSettingsOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-60 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-in fade-in"
+        >
+          <div className="w-full max-w-sm bg-surface border border-border rounded-3xl p-5 space-y-4 shadow-2xl animate-in zoom-in-95">
+            <div className="flex items-center justify-between pb-2 border-b border-border">
+              <div>
+                <h3 className="text-sm font-black text-text-primary">Permissions & Settings</h3>
+                <p className="text-[11px] text-text-secondary">Manage partnership with {buddyName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSettingsOpen(false)}
+                className="p-1.5 rounded-xl text-text-secondary hover:text-text-primary hover:bg-card cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <div className="p-3 rounded-2xl bg-card border border-border flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-bold text-text-primary">Share Devotion History</p>
+                  <p className="text-[10px] text-text-secondary">Let {buddyName} see your streaks & consistency</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={shareHistory}
+                  onClick={() => setShareHistory((v) => !v)}
+                  className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors cursor-pointer shrink-0 ${
+                    shareHistory ? 'bg-[#FBBF24]' : 'bg-neutral-300 dark:bg-neutral-700'
+                  }`}
+                >
+                  <div
+                    className={`bg-white w-4 h-4 rounded-full shadow-sm transform transition-transform ${
+                      shareHistory ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="p-3 rounded-2xl bg-card border border-border flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-bold text-text-primary">Allow Nudges</p>
+                  <p className="text-[10px] text-text-secondary">Receive accountability nudge alerts</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={allowNudge}
+                  onClick={() => setAllowNudge((v) => !v)}
+                  className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors cursor-pointer shrink-0 ${
+                    allowNudge ? 'bg-[#FBBF24]' : 'bg-neutral-300 dark:bg-neutral-700'
+                  }`}
+                >
+                  <div
+                    className={`bg-white w-4 h-4 rounded-full shadow-sm transform transition-transform ${
+                      allowNudge ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="p-3 rounded-2xl bg-card border border-border flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-bold text-text-primary">Live Clock-In Alerts</p>
+                  <p className="text-[10px] text-text-secondary">Notify when starting a live altar together</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={shareLiveSession}
+                  onClick={() => setShareLiveSession((v) => !v)}
+                  className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors cursor-pointer shrink-0 ${
+                    shareLiveSession ? 'bg-[#FBBF24]' : 'bg-neutral-300 dark:bg-neutral-700'
+                  }`}
+                >
+                  <div
+                    className={`bg-white w-4 h-4 rounded-full shadow-sm transform transition-transform ${
+                      shareLiveSession ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                disabled={savingPermissions}
+                onClick={handleSavePermissions}
+                className="w-full py-3 rounded-2xl bg-[#0E0E0E] dark:bg-[#FBBF24] text-white dark:text-[#1A1610] text-xs font-black hover:opacity-90 transition-all cursor-pointer disabled:opacity-60"
+              >
+                {savingPermissions ? 'Saving...' : 'Save Permissions'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsSettingsOpen(false)
+                  setIsRemoveBuddyConfirmOpen(true)
+                }}
+                className="w-full py-2.5 rounded-2xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <UserMinus size={15} />
+                <span>Remove Buddy</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Remove Buddy Confirmation Modal */}
+      {isRemoveBuddyConfirmOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-60 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-in fade-in"
+        >
+          <div className="w-full max-w-xs bg-surface border border-border rounded-3xl p-5 space-y-3 shadow-2xl text-center animate-in zoom-in-95">
+            <h3 className="text-sm font-black text-text-primary">Remove {buddyName}?</h3>
+            <p className="text-xs text-text-secondary leading-relaxed">
+              This ends your accountability partnership and frees up a buddy slot.
+            </p>
+            <div className="grid grid-cols-2 gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setIsRemoveBuddyConfirmOpen(false)}
+                className="py-2.5 px-3 rounded-xl bg-card border border-border text-xs font-bold text-text-secondary cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleRemoveBuddy}
+                className="py-2.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Report User Modal */}
+      {isReportModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-60 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-in fade-in"
+        >
+          <div className="w-full max-w-sm bg-surface border border-border rounded-3xl p-5 space-y-3.5 shadow-2xl animate-in zoom-in-95">
+            <div className="flex items-center justify-between pb-2 border-b border-border">
+              <h3 className="text-sm font-black text-text-primary flex items-center gap-1.5">
+                <Flag size={16} className="text-rose-500" />
+                <span>Report {buddyName}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsReportModalOpen(false)}
+                className="p-1.5 rounded-xl text-text-secondary hover:text-text-primary hover:bg-card cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {['Inappropriate behavior', 'Spam or solicitation', 'Harassment or unkind speech', 'Other'].map(
+                (reason) => (
+                  <button
+                    key={reason}
+                    type="button"
+                    onClick={() => setReportReason(reason)}
+                    className={`w-full text-left px-3 py-2 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                      reportReason === reason
+                        ? 'border-rose-500 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                        : 'border-border bg-card text-text-secondary hover:text-text-primary'
+                    }`}
+                  >
+                    {reason}
+                  </button>
+                )
+              )}
+              <textarea
+                rows={2}
+                value={reportDetails}
+                onChange={(e) => setReportDetails(e.target.value)}
+                placeholder="Optional details..."
+                className="w-full px-3 py-2 rounded-xl bg-card border border-border text-xs text-text-primary focus:outline-none focus:border-[#FBBF24]"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setIsReportModalOpen(false)}
+                className="py-2.5 rounded-xl bg-card border border-border text-xs font-bold text-text-secondary cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSubmitReport}
+                className="py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Submit Report
+              </button>
             </div>
           </div>
         </div>

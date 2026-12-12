@@ -182,5 +182,24 @@ CREATE POLICY "live_rooms_update_auth"
   TO authenticated
   USING (auth.uid() IS NOT NULL);
 
--- 6. Reload PostgREST schema cache
+-- 0. Ensure buddies has connection_type column (safe on older schemas)
+ALTER TABLE public.buddies ADD COLUMN IF NOT EXISTS connection_type TEXT DEFAULT 'sync_code';
+
+-- 6. Enable public.group_messages in Supabase Realtime publication for live group invites & chat
+ALTER TABLE public.group_messages REPLICA IDENTITY FULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime'
+      AND schemaname = 'public'
+      AND tablename = 'group_messages'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.group_messages;
+  END IF;
+END $$;
+
+-- 7. Reload PostgREST schema cache
 NOTIFY pgrst, 'reload schema';

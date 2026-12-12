@@ -30,10 +30,10 @@ export async function GET(req: NextRequest) {
       statusMap[otherId] = { status: b.status, connectionId: b.id }
     })
 
-    // 2. Query profiles with comprehensive search fields
+    // 2. Query profiles using real schema columns (never select nonexistent full_name/email)
     let profilesQuery = supabase
       .from('profiles')
-      .select('id, display_name, full_name, username, avatar_url, buddy_code, church, preferences, email')
+      .select('id, display_name, username, avatar_url, buddy_code, church, preferences')
 
     if (targetId) {
       profilesQuery = profilesQuery.eq('id', targetId)
@@ -50,7 +50,6 @@ export async function GET(req: NextRequest) {
           const cleanCode = query.toUpperCase().replace(/^(FS|SYNC)[-_]?/, '').replace(/[^A-Z0-9]/g, '')
           const orClauses = [
             `display_name.ilike.%${sanitized}%`,
-            `full_name.ilike.%${sanitized}%`,
             `username.ilike.%${sanitized}%`,
             `church.ilike.%${sanitized}%`,
             `buddy_code.ilike.%${sanitized}%`,

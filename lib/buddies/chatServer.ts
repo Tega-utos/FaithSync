@@ -28,13 +28,12 @@ export async function getAuthenticatedUser(req: NextRequest | Request, supabase:
 export async function resolveSenderDisplayName(supabase: any, user: any): Promise<string> {
   try {
     const { data: profile } = await (supabase.from('profiles') as any)
-      .select('display_name, full_name, username')
+      .select('display_name, username')
       .eq('id', user.id)
       .maybeSingle()
 
     const name =
       profile?.display_name?.trim() ||
-      profile?.full_name?.trim() ||
       profile?.username?.trim() ||
       user?.user_metadata?.full_name?.trim() ||
       user?.user_metadata?.display_name?.trim() ||
@@ -77,7 +76,7 @@ export async function resolveBuddyConnectionAndChat(
   }
 
   const { data: connections, error: connError } = await (supabase.from('buddies') as any)
-    .select('id, user_id, buddy_id, status, connection_type, created_at, updated_at')
+    .select('*')
     .or(
       `and(user_id.eq.${currentUserId},buddy_id.eq.${partnerId}),and(user_id.eq.${partnerId},buddy_id.eq.${currentUserId})`
     )
