@@ -1178,10 +1178,13 @@ export default function BuddyChatPage() {
   }
 
   // End Live Session & Log to Database
+  // In 1-on-1 Buddy sessions, leaving early saves your own minutes without kicking your buddy out
+  // if they are still present in the room; the room closes when both leave or time reaches 00:00.
   const handleConfirmEndSession = async () => {
     setShowEndConfirm(false)
     setIsLiveOverlayOpen(false)
 
+    const shouldEndForAll = !isBuddyPresentInRoom || hasReachedLiveTarget
     const roomId = currentUser ? `buddy-${[currentUser.id, buddyId].sort().join('_')}` : `buddy-${buddyId}`
 
     try {
@@ -1190,7 +1193,7 @@ export default function BuddyChatPage() {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
       if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
 
-      // Persist Completed Devotion Session & stamp meta.endedAt via Server-Validated Live Endpoint
+      // Persist Completed Devotion Session & conditionally stamp meta.endedAt
       await fetch('/api/session/live', {
         method: 'POST',
         headers,
@@ -1204,7 +1207,7 @@ export default function BuddyChatPage() {
           elapsedSeconds: liveDurationSecs,
           targetMins: liveTargetMins,
           focusText: liveFocusText || `Buddy Session with ${buddyName}`,
-          endForAll: true,
+          endForAll: shouldEndForAll,
         }),
       })
     } catch (err) {
@@ -1215,7 +1218,9 @@ export default function BuddyChatPage() {
     setLiveStartedAtMs(null)
 
     if (currentUser) {
-      broadcastBuddyLiveState(buddyId, currentUser.id, 'end')
+      if (shouldEndForAll) {
+        broadcastBuddyLiveState(buddyId, currentUser.id, 'end')
+      }
       const refreshed = await fetchBuddyMessages(buddyId, currentUser.id)
       setMessages((prev) => mergeServerMessages(prev, refreshed as any))
     }
@@ -1224,9 +1229,11 @@ export default function BuddyChatPage() {
     setTimeout(() => setToastMessage(null), 3500)
   }
 
-  // Format live timer display
-  const m = Math.floor(liveDurationSecs / 60)
-  const s = liveDurationSecs % 60
+  // Format live countdown display (counts DOWN from target to 00:00)
+  const totalTargetSecs = Math.max(60, liveTargetMins * 60)
+  const remainingSecs = Math.max(0, totalTargetSecs - liveDurationSecs)
+  const m = Math.floor(remainingSecs / 60)
+  const s = remainingSecs % 60
   const liveFormatted = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 
   // Find the latest active live clock-in session in the chat (respecting meta.endedAt)
@@ -2496,7 +2503,7 @@ export default function BuddyChatPage() {
                     {hasReachedLiveTarget ? 'Target Reached ✓' : liveDiscipline}
                   </span>
                   <span className="text-[10px] text-slate-400 font-mono-tabular">
-                    Target: {liveTargetMins}m
+                    {hasReachedLiveTarget ? 'Keep praying or Save & Finish' : `Remaining • ${liveTargetMins}m goal`}
                   </span>
                 </div>
               </div>
@@ -2572,10 +2579,14 @@ export default function BuddyChatPage() {
               <button
                 type="button"
                 onClick={() => setShowEndConfirm(true)}
-                className="py-3 px-5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-2 shadow-lg active:scale-95 transition-all cursor-pointer"
+                className={`py-3 px-5 rounded-2xl text-white font-bold text-xs flex items-center gap-2 shadow-lg active:scale-95 transition-all cursor-pointer ${
+                  hasReachedLiveTarget
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
               >
                 <Square size={16} weight="fill" />
-                <span>Finish & Credit Target</span>
+                <span>{hasReachedLiveTarget ? 'Save & Finish' : 'Finish & Save'}</span>
               </button>
             </div>
           </div>

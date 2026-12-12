@@ -375,15 +375,16 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Log session to public.sessions for accurate daily target & streak credit (when >= 30s spent)
+      // Log session to public.sessions ONLY for Solo / 1-on-1 Buddy clock-ins
+      // (Group clock-ins are bonus fellowship only and do not alter personal daily targets or streaks)
       let loggedSession: any = null
       let updatedStreak = 0
 
-      if (actualDurationSeconds >= 30) {
+      if (!isGroup && actualDurationSeconds >= 30) {
         const { data: inserted, error: logErr } = await (supabase.from('sessions') as any)
           .insert({
             user_id: user.id,
-            group_id: groupId || null,
+            group_id: null,
             type: inviteDiscipline,
             duration_seconds: actualDurationSeconds,
             target_duration_seconds: targetDurationSeconds,
@@ -426,13 +427,12 @@ export async function POST(req: NextRequest) {
             await (supabase.from('group_messages') as any).insert({
               group_id: groupId,
               sender_id: user.id,
-              content: `Group session ended: Logged ${displayMins}m of ${disciplineLabel}.`,
+              content: `Group fellowship ended: ${displayMins}m of ${disciplineLabel} together.`,
               message_type: 'system',
               meta: {
                 actualDurationMinutes: displayMins,
                 discipline: inviteDiscipline,
                 isComplete,
-                sessionId: loggedSession?.id,
               },
             })
           } catch (sysErr) {

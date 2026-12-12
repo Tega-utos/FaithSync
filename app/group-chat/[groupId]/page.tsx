@@ -1037,14 +1037,16 @@ export default function GroupChatPage() {
     setMessages((prev) => mergeGroupServerMessages(prev, refreshed as any))
 
     if (!endForAll) {
-      setToastMessage(`Saved ${Math.max(1, Math.round(liveDurationSecs / 60))}m to your daily targets! ✓`)
-      setTimeout(() => setToastMessage(null), 3500)
+      setToastMessage('Left the group fellowship room ✓')
+      setTimeout(() => setToastMessage(null), 3000)
     }
   }
 
-  // Format live timer
-  const m = Math.floor(liveDurationSecs / 60)
-  const s = liveDurationSecs % 60
+  // Format live countdown display (counts DOWN from target to 00:00)
+  const totalTargetSecs = Math.max(60, liveTargetMins * 60)
+  const remainingSecs = Math.max(0, totalTargetSecs - liveDurationSecs)
+  const m = Math.floor(remainingSecs / 60)
+  const s = remainingSecs % 60
   const liveFormatted = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 
   if (loading) {
@@ -2360,7 +2362,7 @@ export default function GroupChatPage() {
                     {hasReachedLiveTarget ? 'Target Reached ✓' : liveDiscipline}
                   </span>
                   <span className="text-[10px] text-slate-400 font-mono-tabular">
-                    Target: {liveTargetMins}m
+                    {hasReachedLiveTarget ? 'Keep praying or Finish' : `Remaining • ${liveTargetMins}m cohort`}
                   </span>
                 </div>
               </div>
@@ -2487,8 +2489,8 @@ export default function GroupChatPage() {
                   {isHostUser
                     ? 'End For All'
                     : hasReachedLiveTarget
-                    ? 'Complete & Save'
-                    : 'Finish & Save'}
+                    ? 'Finish & Leave'
+                    : 'Leave Room'}
                 </span>
               </button>
               </div>
@@ -2508,9 +2510,9 @@ export default function GroupChatPage() {
             </div>
 
             <div className="space-y-1">
-              <h3 className="text-lg font-black text-text-primary">Group Session Complete!</h3>
+              <h3 className="text-lg font-black text-text-primary">Group Fellowship Complete!</h3>
               <p className="text-xs text-text-secondary">
-                {groupName} showed up together in unity.
+                {groupName} showed up together in unity (bonus group fellowship).
               </p>
             </div>
 
