@@ -76,11 +76,12 @@ export default function OtherUserProfilePage() {
             church: (targetProfile as any).church || 'Local Assembly',
           })
 
-          // 2. Check Connection Status
+          // 2. Check Connection Status & Partnership Permissions
+          let canSeeHistory = true
           if (user) {
-            const { data: conn } = await supabase
-              .from('buddies')
-              .select('id, user_id, buddy_id, status')
+            const { data: conn } = await (supabase
+              .from('buddies') as any)
+              .select('id, user_id, buddy_id, status, permissions')
               .or(
                 `and(user_id.eq.${user.id},buddy_id.eq.${targetUserId}),and(user_id.eq.${targetUserId},buddy_id.eq.${user.id})`
               )
@@ -97,22 +98,33 @@ export default function OtherUserProfilePage() {
                   setConnectionStatus('pending')
                 }
               }
+              if (
+                conn.permissions &&
+                (conn.permissions.shareHistory === false || conn.permissions.canViewDetailedHistory === false)
+              ) {
+                canSeeHistory = false
+              }
             }
           }
 
-          // 3. Check Today's Activity (Boolean only, no minute counts revealed)
-          const startOfToday = new Date()
-          startOfToday.setHours(0, 0, 0, 0)
+          // 3. Check Today's Activity (Respects shareHistory partnership permission)
+          if (canSeeHistory) {
+            const startOfToday = new Date()
+            startOfToday.setHours(0, 0, 0, 0)
 
-          const { data: todaySessions } = await supabase
-            .from('sessions')
-            .select('type, is_complete')
-            .eq('user_id', targetUserId)
-            .gte('started_at', startOfToday.toISOString())
+            const { data: todaySessions } = await supabase
+              .from('sessions')
+              .select('type, is_complete')
+              .eq('user_id', targetUserId)
+              .gte('started_at', startOfToday.toISOString())
 
-          if (todaySessions && todaySessions.length > 0) {
-            setPrayerActiveToday(todaySessions.some((s) => s.type === 'prayer'))
-            setStudyActiveToday(todaySessions.some((s) => s.type === 'study' || s.type === 'word'))
+            if (todaySessions && todaySessions.length > 0) {
+              setPrayerActiveToday(todaySessions.some((s) => s.type === 'prayer'))
+              setStudyActiveToday(todaySessions.some((s) => s.type === 'study' || s.type === 'word'))
+            }
+          } else {
+            setPrayerActiveToday(false)
+            setStudyActiveToday(false)
           }
         }
       } catch (err) {

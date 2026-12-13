@@ -843,13 +843,14 @@ export async function sendBuddyMessage(
 }
 
 /**
- * Send a clean accountability nudge alert (in-app + Web Push + live buzz) without cluttering chat
+ * Send a persistent accountability nudge memo (saved in chat + in-app/push alert + Realtime broadcast)
  */
 export async function sendBuddyNudge(
   buddyId: string,
   currentUserId: string,
-  content?: string
-): Promise<{ success: boolean; message: string }> {
+  content?: string,
+  scripture?: { verseReference?: string; verseText?: string }
+): Promise<BuddyChatMessage> {
   const supabase = createClient()
   const {
     data: { session },
@@ -863,15 +864,34 @@ export async function sendBuddyNudge(
   const res = await fetch('/api/buddy/nudge', {
     method: 'POST',
     headers,
-    body: JSON.stringify({ buddyId, content }),
+    body: JSON.stringify({
+      buddyId,
+      content,
+      verseReference: scripture?.verseReference,
+      verseText: scripture?.verseText,
+    }),
   })
 
   const data = await res.json().catch(() => ({}))
-  if (!res.ok) {
+  if (!res.ok || !data.message?.id) {
     throw new Error(data.error || 'Failed to send nudge.')
   }
 
-  // Also send an instant ephemeral buzz over the active Realtime channel if buddy is online
+  const savedMsg: BuddyChatMessage = {
+    id: data.message.id,
+    chat_id: data.message.chat_id,
+    sender_id: data.message.sender_id,
+    recipient_id: data.message.recipient_id,
+    content: data.message.content,
+    message_type: data.message.message_type as any,
+    meta: data.message.meta,
+    created_at: data.message.created_at,
+  }
+
+  appendMessageToLocalCache(buddyId, savedMsg)
+  broadcastBuddyMessage(buddyId, currentUserId, savedMsg)
+
+  // Also send an instant buzz event over the active Realtime channel
   try {
     const pairKey = getBuddyPairKey(currentUserId, buddyId)
     const channel = activeBuddyChannels.get(pairKey)
@@ -882,17 +902,14 @@ export async function sendBuddyNudge(
         payload: {
           senderId: currentUserId,
           senderName: data.senderName || 'Your Buddy',
-          message: data.message || content || 'Keep showing up in prayer & Scripture today!',
+          message: savedMsg.content,
           timestamp: Date.now(),
         },
       })
     }
   } catch (_) {}
 
-  return {
-    success: true,
-    message: data.message || content || 'Keep showing up in prayer & Scripture today!',
-  }
+  return savedMsg
 }
 
 /**

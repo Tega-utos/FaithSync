@@ -57,6 +57,7 @@ import {
   broadcastBuddyLiveState,
 } from '@/features/buddies/services/buddyService'
 import { getLocalDateKey } from '@/lib/utils/date'
+import { invalidateMemoryCache } from '@/lib/cache/clientCache'
 import { getDevotionState, getElapsedSeconds, getRemainingSeconds } from '@/lib/devotionSync'
 import { calculateUserStreak } from '@/lib/utils/streak'
 import { ScripturePicker, ScriptureSelection } from '@/components/scripture/ScripturePicker'
@@ -90,10 +91,22 @@ interface ChatMessage {
 }
 
 function mergeServerMessages(prev: ChatMessage[], fresh: ChatMessage[]): ChatMessage[] {
-  const freshIds = new Set(fresh.map((m) => m.id))
-  const inFlightOptimistic = prev.filter((m) => m.id.startsWith('temp-') && !freshIds.has(m.id))
-  if (inFlightOptimistic.length === 0) return fresh
-  return [...fresh, ...inFlightOptimistic]
+  const seen = new Set<string>()
+  const dedupedFresh: ChatMessage[] = []
+  for (const m of fresh) {
+    if (!seen.has(m.id)) {
+      seen.add(m.id)
+      dedupedFresh.push(m)
+    }
+  }
+  const inFlightOptimistic = prev.filter((m) => m.id.startsWith('temp-') && !seen.has(m.id))
+  if (inFlightOptimistic.length === 0) return dedupedFresh
+  return [...dedupedFresh, ...inFlightOptimistic]
+}
+
+function replaceOptimisticMessage(prev: ChatMessage[], tempId: string, saved: ChatMessage): ChatMessage[] {
+  const withoutTempAndDup = prev.filter((m) => m.id !== tempId && m.id !== saved.id)
+  return [...withoutTempAndDup, saved]
 }
 
 export default function BuddyChatPage() {
@@ -108,6 +121,7 @@ export default function BuddyChatPage() {
 
   const [loading, setLoading] = useState(true)
   const [currentUser, setCurrentUser] = useState<any>(null)
+  const [myAvatar, setMyAvatar] = useState<string | null>(null)
   const [buddyName, setBuddyName] = useState('Accountability Buddy')
   const [buddyInitial, setBuddyInitial] = useState('A')
   const [buddyAvatar, setBuddyAvatar] = useState<string | null>(null)
@@ -205,6 +219,12 @@ export default function BuddyChatPage() {
   const [reportReason, setReportReason] = useState('Inappropriate behavior')
   const [reportDetails, setReportDetails] = useState('')
   const [savingPermissions, setSavingPermissions] = useState(false)
+  // Custom Nudge Composer Modal State
+  const [isNudgeModalOpen, setIsNudgeModalOpen] = useState(false)
+  const [nudgeComment, setNudgeComment] = useState('')
+  const [nudgeScripture, setNudgeScripture] = useState<{ verseReference: string; verseText: string } | null>(null)
+  const [isPickingNudgeScripture, setIsPickingNudgeScripture] = useState(false)
+  const [sendingNudge, setSendingNudge] = useState(false)
   // Image Messaging State
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [selectedImage, setSelectedImage] = useState<string | null>(null)
@@ -251,6 +271,8 @@ export default function BuddyChatPage() {
 
   // Live Devotion Room (WebRTC Voice Chat + Server-Anchored Wall-Clock Timer)
   const [isLiveOverlayOpen, setIsLiveOverlayOpen] = useState(false)
+  const [isLiveMinimized, setIsLiveMinimized] = useState(false)
+  const [isLiveAudioMenuOpen, setIsLiveAudioMenuOpen] = useState(false)
   const [isBuddyPresentInRoom, setIsBuddyPresentInRoom] = useState(false)
   const [liveDiscipline, setLiveDiscipline] = useState<'prayer' | 'study'>('prayer')
   const [liveDurationSecs, setLiveDurationSecs] = useState(0)
@@ -333,14 +355,68 @@ export default function BuddyChatPage() {
     async function loadChatContext() {
       if (!buddyId) return
 
+      // 0. Instant local cache hydration so the chat opens in <10ms without blocking spinner
+      if (typeof window !== 'undefined') {
+        try {
+          const cachedMsgsRaw = localStorage.getItem(`faithsync_buddy_msgs_${buddyId}`)
+          if (cachedMsgsRaw) {
+            const parsed = JSON.parse(cachedMsgsRaw)
+            if (Array.isArray(parsed)) {
+              setMessages(parsed)
+              setLoading(false)
+            }
+          }
+          const cachedBuddies = localStorage.getItem('faithsync_buddies_cache')
+          if (cachedBuddies) {
+            const list = JSON.parse(cachedBuddies)
+            const found = list.find((b: any) => b.id === buddyId || b.userId === buddyId)
+            if (found?.name && found.name.toLowerCase() !== 'believer') {
+              setBuddyName(found.name)
+              setBuddyInitial(found.name.charAt(0).toUpperCase())
+            }
+            if (found?.avatarUrl) setBuddyAvatar(found.avatarUrl)
+            if (found?.church) setBuddyChurch(found.church)
+          }
+        } catch {}
+      }
+
       try {
         const supabase = createClient()
         const {
-          data: { user },
-        } = await supabase.auth.getUser()
+          data: { session },
+        } = await supabase.auth.getSession()
+        const user = session?.user || null
         setCurrentUser(user)
 
-        // 1. Fetch Genuine Buddy Profile & Real Streak (with fallback to buddies relation, search API, and local cache)
+        // Run self avatar, partner profile, connection, messages & streak IN PARALLEL (eliminates 5-step waterfall)
+        const [selfRes, partnerRes, connRes, msgsRes, streakRes] = await Promise.all([
+          user
+            ? (supabase.from('profiles') as any).select('avatar_url').eq('id', user.id).maybeSingle()
+            : Promise.resolve({ data: null }),
+          (supabase.from('profiles') as any)
+            .select('id, display_name, username, avatar_url, church, preferences')
+            .eq('id', buddyId)
+            .maybeSingle(),
+          user
+            ? (supabase.from('buddies') as any)
+                .select('*')
+                .or(
+                  `and(user_id.eq.${user.id},buddy_id.eq.${buddyId}),and(user_id.eq.${buddyId},buddy_id.eq.${user.id})`
+                )
+                .maybeSingle()
+            : Promise.resolve({ data: null }),
+          user ? fetchBuddyMessages(buddyId, user.id) : Promise.resolve([]),
+          calculateUserStreak(buddyId, supabase).catch(() => 0),
+        ])
+
+        if (user) {
+          setMyAvatar(selfRes?.data?.avatar_url || user.user_metadata?.avatar_url || null)
+        }
+        if (user && Array.isArray(msgsRes)) {
+          setMessages((prev) => mergeServerMessages(prev, msgsRes as any))
+        }
+        setBuddyStreak(streakRes || 0)
+
         let resolvedName = ''
         let resolvedChurch = ''
         let resolvedAvatar: string | null = null
@@ -349,26 +425,14 @@ export default function BuddyChatPage() {
           if (!prof) return ''
           const display = prof.display_name?.trim()
           if (display && display.toLowerCase() !== 'believer') return display
-          const full = prof.full_name?.trim()
-          if (full && full.toLowerCase() !== 'believer') return full
           const username = prof.username?.trim()
           if (username && username.toLowerCase() !== 'believer') return username
           if (display) return display
-          if (prof.email) {
-            const handle = prof.email.split('@')[0]
-            if (handle) return handle.charAt(0).toUpperCase() + handle.slice(1)
-          }
           return ''
         }
 
-        let { data: partnerProfile, error: profErr } = await (supabase
-          .from('profiles') as any)
-          .select('id, display_name, username, avatar_url, church, preferences')
-          .eq('id', buddyId)
-          .maybeSingle()
-
-        // Fallback if optional columns (like church) aren't on older schemas
-        if (profErr || !partnerProfile) {
+        let partnerProfile = partnerRes?.data
+        if (partnerRes?.error || !partnerProfile) {
           const fallbackRes = await (supabase.from('profiles') as any)
             .select('id, display_name, username, avatar_url')
             .eq('id', buddyId)
@@ -382,29 +446,6 @@ export default function BuddyChatPage() {
           resolvedAvatar = partnerProfile.avatar_url || null
         }
 
-        if ((!resolvedName || !resolvedAvatar) && user) {
-          try {
-            const { data: conn } = await (supabase
-              .from('buddies') as any)
-              .select(`
-                id, status, user_id, buddy_id,
-                user_profile:profiles!buddies_user_id_fkey(id, display_name, username, avatar_url),
-                buddy_profile:profiles!buddies_buddy_id_fkey(id, display_name, username, avatar_url)
-              `)
-              .or(`and(user_id.eq.${user.id},buddy_id.eq.${buddyId}),and(user_id.eq.${buddyId},buddy_id.eq.${user.id})`)
-              .maybeSingle()
-
-            const p = conn?.user_id === user.id ? conn?.buddy_profile : conn?.user_profile
-            if (p) {
-              if (!resolvedName) resolvedName = resolveBelieverName(p)
-              if (!resolvedAvatar && p.avatar_url) resolvedAvatar = p.avatar_url
-            }
-          } catch (e) {
-            console.debug('Buddy relation join fallback:', e)
-          }
-        }
-
-        // Secondary fallback: Direct API query to /api/buddy/search?id=buddyId
         if (!resolvedName) {
           try {
             const res = await fetch(`/api/buddy/search?id=${encodeURIComponent(buddyId)}`)
@@ -419,22 +460,6 @@ export default function BuddyChatPage() {
                 if (!resolvedAvatar && match.avatarUrl) resolvedAvatar = match.avatarUrl
               }
             }
-          } catch (apiErr) {
-            console.debug('Fallback buddy search fetch error:', apiErr)
-          }
-        }
-
-        // Tertiary fallback: localStorage cached buddies
-        if (!resolvedName && typeof window !== 'undefined') {
-          try {
-            const cached = localStorage.getItem('faithsync_buddies_cache')
-            if (cached) {
-              const list = JSON.parse(cached)
-              const found = list.find((b: any) => b.id === buddyId || b.userId === buddyId)
-              if (found?.name && found.name.toLowerCase() !== 'believer') resolvedName = found.name
-              if (!resolvedAvatar && found?.avatarUrl) resolvedAvatar = found.avatarUrl
-              if (!resolvedChurch && found?.church) resolvedChurch = found.church
-            }
           } catch {}
         }
 
@@ -444,35 +469,29 @@ export default function BuddyChatPage() {
         setBuddyChurch(resolvedChurch || 'Local Assembly')
         if (resolvedAvatar) setBuddyAvatar(resolvedAvatar)
 
-        // 2. Fetch Genuine Buddy Streak from Database
-        const realBuddyStreak = await calculateUserStreak(buddyId, supabase)
-        setBuddyStreak(realBuddyStreak)
-
-        if (user) {
-          // Check connection type & permissions safely using select('*')
-          const { data: conn } = await (supabase
-            .from('buddies') as any)
-            .select('*')
-            .or(`and(user_id.eq.${user.id},buddy_id.eq.${buddyId}),and(user_id.eq.${buddyId},buddy_id.eq.${user.id})`)
-            .maybeSingle()
-
-          if (conn?.permissions) {
-            if (typeof conn.permissions.shareHistory === 'boolean') setShareHistory(conn.permissions.shareHistory)
-            if (typeof conn.permissions.allowNudge === 'boolean') setAllowNudge(conn.permissions.allowNudge)
-            if (typeof conn.permissions.shareLiveSession === 'boolean') setShareLiveSession(conn.permissions.shareLiveSession)
+        const conn = connRes?.data
+        if (conn?.permissions) {
+          const perms = conn.permissions
+          if (typeof perms.shareHistory === 'boolean') {
+            setShareHistory(perms.shareHistory)
+          } else if (typeof perms.canViewDetailedHistory === 'boolean') {
+            setShareHistory(perms.canViewDetailedHistory)
           }
-
-          if (conn?.connection_type === 'square') {
-            setIsSquareConnection(true)
-            const startTimeMs = new Date(conn.updated_at || conn.created_at || Date.now()).getTime()
-            setSquareConnectionExpiresAt(new Date(startTimeMs + 3 * 24 * 60 * 60 * 1000).toISOString())
-          } else {
-            setIsSquareConnection(false)
-            setSquareConnectionExpiresAt(null)
+          if (typeof perms.allowNudge === 'boolean') setAllowNudge(perms.allowNudge)
+          if (typeof perms.shareLiveSession === 'boolean') {
+            setShareLiveSession(perms.shareLiveSession)
+          } else if (typeof perms.sendNotificationOnStart === 'boolean') {
+            setShareLiveSession(perms.sendNotificationOnStart)
           }
+        }
 
-          const realMessages = await fetchBuddyMessages(buddyId, user.id)
-          setMessages(realMessages as any)
+        if (conn?.connection_type === 'square') {
+          setIsSquareConnection(true)
+          const startTimeMs = new Date(conn.updated_at || conn.created_at || Date.now()).getTime()
+          setSquareConnectionExpiresAt(new Date(startTimeMs + 3 * 24 * 60 * 60 * 1000).toISOString())
+        } else {
+          setIsSquareConnection(false)
+          setSquareConnectionExpiresAt(null)
         }
       } catch (err) {
         console.error('Chat load error:', err)
@@ -681,7 +700,7 @@ export default function BuddyChatPage() {
 
     try {
       const sent = await sendBuddyMessage(buddyId, currentUser.id, text, 'text')
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+      setMessages((prev) => replaceOptimisticMessage(prev, tempId, sent as any))
     } catch (err: any) {
       console.error('Send message error:', err)
       setMessages((prev) => prev.filter((m) => m.id !== tempId))
@@ -730,7 +749,7 @@ export default function BuddyChatPage() {
 
     try {
       const sent = await sendBuddyMessage(buddyId, currentUser.id, '📷 Image', 'image', { imageUrl: imgData })
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+      setMessages((prev) => replaceOptimisticMessage(prev, tempId, sent as any))
     } catch (err: any) {
       console.error('Send image error:', err)
       setMessages((prev) => prev.filter((m) => m.id !== tempId))
@@ -741,7 +760,7 @@ export default function BuddyChatPage() {
     }
   }
 
-  // Handle Scripture Picker Selection
+  // Handle Scripture Picker Selection (supports both direct chat share AND attaching to a Nudge)
   const handleSelectScripture = async (selection: ScriptureSelection) => {
     if (!currentUser) return
     setIsScripturePickerOpen(false)
@@ -754,6 +773,15 @@ export default function BuddyChatPage() {
       } catch (e) {
         console.error('Fetch verse error in buddy-chat:', e)
       }
+    }
+
+    if (isPickingNudgeScripture) {
+      setIsPickingNudgeScripture(false)
+      setNudgeScripture({
+        verseReference: selection.reference,
+        verseText: finalVerseText || selection.reference,
+      })
+      return
     }
 
     const messageContent = finalVerseText
@@ -787,7 +815,7 @@ export default function BuddyChatPage() {
           versionId: selection.versionId || 'web',
         }
       )
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+      setMessages((prev) => replaceOptimisticMessage(prev, tempId, sent as any))
     } catch (err: any) {
       console.error('Send scripture error:', err)
       setMessages((prev) => prev.filter((m) => m.id !== tempId))
@@ -867,6 +895,7 @@ export default function BuddyChatPage() {
       setLiveStartedAtMs(startMs)
       setLiveDurationSecs(0)
       setHasReachedLiveTarget(false)
+      setIsLiveMinimized(false)
       setIsLiveOverlayOpen(true)
       playChime()
     }
@@ -880,7 +909,7 @@ export default function BuddyChatPage() {
 
     try {
       const sent = await sendBuddyMessage(buddyId, currentUser.id, contentText, 'clockin_invite', metaObj)
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+      setMessages((prev) => replaceOptimisticMessage(prev, tempId, sent as any))
       if (sent?.id && !isScheduleEnabled) {
         setActiveLiveMessageId(sent.id)
       }
@@ -949,12 +978,13 @@ export default function BuddyChatPage() {
     setLiveStartedAtMs(new Date(startedAtISO).getTime())
     setLiveDurationSecs(0)
     setHasReachedLiveTarget(false)
+    setIsLiveMinimized(false)
     setIsLiveOverlayOpen(true)
     playChime()
 
     try {
       const sent = await sendBuddyMessage(buddyId, currentUser.id, contentText, 'clockin_invite', metaObj)
-      setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+      setMessages((prev) => replaceOptimisticMessage(prev, tempId, sent as any))
       if (sent?.id) setActiveLiveMessageId(sent.id)
       broadcastBuddyLiveState(buddyId, currentUser.id, 'start', metaObj)
 
@@ -1021,6 +1051,7 @@ export default function BuddyChatPage() {
     setLiveStartedAtMs(targetStartTime)
     setLiveDurationSecs(elapsedSeconds)
     setHasReachedLiveTarget(false)
+    setIsLiveMinimized(false)
     setIsLiveOverlayOpen(true)
     playChime()
 
@@ -1088,8 +1119,8 @@ export default function BuddyChatPage() {
     }
   }, [joinLiveParam, loading, messages, currentUser])
 
-  // Send Nudge (Clean alert/buzz to buddy without cluttering chat)
-  const handleSendNudge = async () => {
+  // Open Nudge Composer Modal from 3-dots menu
+  const handleOpenNudgeModal = () => {
     setIsMenuOpen(false)
     if (!currentUser) return
 
@@ -1099,8 +1130,60 @@ export default function BuddyChatPage() {
       return
     }
 
+    if (!allowNudge) {
+      setToastMessage('Nudges are paused in Permissions & Settings.')
+      setTimeout(() => setToastMessage(null), 3500)
+      return
+    }
+
+    setNudgeComment('')
+    setNudgeScripture(null)
+    setIsNudgeModalOpen(true)
+  }
+
+  // Send Custom Nudge (with optional personal comment & optional scripture — no forced default verse)
+  const handleSendNudge = async () => {
+    if (!currentUser || sendingNudge) return
+    setSendingNudge(true)
+    setIsNudgeModalOpen(false)
+
+    const cleanComment = nudgeComment.trim()
+    const attached = nudgeScripture
+    const nudgeContent =
+      cleanComment ||
+      (attached ? `Sent you an encouragement with ${attached.verseReference}` : 'Keep showing up today!')
+
+    const tempId = `temp-nudge-${Date.now()}`
+    const optMeta: Record<string, any> = {
+      senderName:
+        currentUser?.user_metadata?.full_name ||
+        currentUser?.user_metadata?.display_name ||
+        'You',
+    }
+    if (attached) {
+      optMeta.verseReference = attached.verseReference
+      optMeta.verseText = attached.verseText
+    }
+
+    const optMsg: ChatMessage = {
+      id: tempId,
+      sender_id: currentUser.id,
+      recipient_id: buddyId,
+      content: nudgeContent,
+      message_type: 'nudge',
+      meta: optMeta,
+      created_at: new Date().toISOString(),
+    }
+    setMessages((prev) => [...prev, optMsg])
+
     try {
-      await sendBuddyNudge(buddyId, currentUser.id)
+      const saved = await sendBuddyNudge(
+        buddyId,
+        currentUser.id,
+        cleanComment || undefined,
+        attached || undefined
+      )
+      setMessages((prev) => replaceOptimisticMessage(prev, tempId, saved as any))
       if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
         try {
           navigator.vibrate(80)
@@ -1110,36 +1193,47 @@ export default function BuddyChatPage() {
       setTimeout(() => setToastMessage(null), 3000)
     } catch (err: any) {
       console.error('Send nudge error:', err)
+      setMessages((prev) => prev.filter((m) => m.id !== tempId))
       setToastMessage(err?.message || 'Failed to send nudge. Please try again.')
       setTimeout(() => setToastMessage(null), 3500)
+    } finally {
+      setSendingNudge(false)
+      setNudgeComment('')
+      setNudgeScripture(null)
     }
   }
 
-  // Save Buddy Permissions to Supabase
+  // Save Buddy Permissions to Supabase (syncs all canonical + profile permission keys)
   const handleSavePermissions = async () => {
     if (!currentUser || !buddyId) return
     setSavingPermissions(true)
     try {
       const supabase = createClient()
-      await (supabase.from('buddies') as any)
+      const { error } = await (supabase.from('buddies') as any)
         .update({
           permissions: {
             shareHistory,
             allowNudge,
             shareLiveSession,
+            canViewDetailedHistory: shareHistory,
+            sendNotificationOnStart: shareLiveSession,
+            canInviteToClockIn: shareLiveSession,
           },
         })
         .or(
           `and(user_id.eq.${currentUser.id},buddy_id.eq.${buddyId}),and(user_id.eq.${buddyId},buddy_id.eq.${currentUser.id})`
         )
 
+      if (error) throw error
+
+      invalidateMemoryCache()
       setIsSettingsOpen(false)
-      setToastMessage('Buddy permissions saved ✓')
+      setToastMessage('Buddy permissions saved across FaithSync ✓')
       setTimeout(() => setToastMessage(null), 3000)
-    } catch (err) {
+    } catch (err: any) {
       console.error('Save permissions error:', err)
-      setToastMessage('Failed to save permissions')
-      setTimeout(() => setToastMessage(null), 3000)
+      setToastMessage(err?.message || 'Failed to save permissions')
+      setTimeout(() => setToastMessage(null), 3500)
     } finally {
       setSavingPermissions(false)
     }
@@ -1183,6 +1277,8 @@ export default function BuddyChatPage() {
   const handleConfirmEndSession = async () => {
     setShowEndConfirm(false)
     setIsLiveOverlayOpen(false)
+    setIsLiveMinimized(false)
+    setIsLiveAudioMenuOpen(false)
 
     const shouldEndForAll = !isBuddyPresentInRoom || hasReachedLiveTarget
     const roomId = currentUser ? `buddy-${[currentUser.id, buddyId].sort().join('_')}` : `buddy-${buddyId}`
@@ -1227,6 +1323,12 @@ export default function BuddyChatPage() {
 
     setToastMessage(`Logged ${Math.max(1, Math.round(liveDurationSecs / 60))}m of ${liveDiscipline}! ✓`)
     setTimeout(() => setToastMessage(null), 3500)
+
+    // Immediately refresh Dashboard rings, Weekly Progress & Streak cache
+    invalidateMemoryCache()
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('faithsync_session_updated'))
+    }
   }
 
   // Format live countdown display (counts DOWN from target to 00:00)
@@ -1356,11 +1458,18 @@ export default function BuddyChatPage() {
                 {!isSquareConnection && (
                   <button
                     type="button"
-                    onClick={handleSendNudge}
-                    className="w-full px-3 py-2 rounded-xl text-left hover:bg-subtle flex items-center gap-2 cursor-pointer transition-colors"
+                    onClick={handleOpenNudgeModal}
+                    className="w-full px-3 py-2 rounded-xl text-left hover:bg-subtle flex items-center justify-between gap-2 cursor-pointer transition-colors"
                   >
-                    <HandWaving size={16} className="text-text-secondary shrink-0" />
-                    <span>Send Nudge</span>
+                    <span className="flex items-center gap-2">
+                      <HandWaving size={16} className="text-text-secondary shrink-0" />
+                      <span>Send Nudge</span>
+                    </span>
+                    {!allowNudge && (
+                      <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-subtle text-text-muted">
+                        Paused
+                      </span>
+                    )}
                   </button>
                 )}
 
@@ -1415,8 +1524,8 @@ export default function BuddyChatPage() {
         </div>
       </div>
 
-      {/* 1.5 Collaborative Live Devotion Altar Banner */}
-      {latestLiveSession && (
+      {/* 1.5 Collaborative Live Devotion Altar Banner (also restores minimized live room) */}
+      {(latestLiveSession || isLiveOverlayOpen) && (
         <div className="px-4 py-3 bg-gradient-to-r from-amber-500/15 via-[#FBBF24]/20 to-amber-500/15 dark:from-amber-950/40 dark:via-amber-900/40 dark:to-amber-950/40 border-b border-[#FBBF24]/40 flex items-center justify-between shrink-0 animate-in fade-in z-10">
           <div className="flex items-center gap-2.5 truncate flex-1 min-w-0">
             <span className="relative flex h-3 w-3 shrink-0">
@@ -1425,14 +1534,16 @@ export default function BuddyChatPage() {
             </span>
             <div className="truncate">
               <p className="text-xs font-black text-text-primary truncate flex items-center gap-1.5">
-                <span>Live Devotion Altar Active</span>
-                <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 capitalize bg-amber-200/60 dark:bg-amber-900/60 px-1.5 py-0.5 rounded">
-                  {latestLiveSession.meta?.discipline || 'prayer'} ({latestLiveSession.meta?.durationMins || 15}m)
+                <span>{isLiveOverlayOpen ? 'Altar Running' : 'Live Devotion Altar Active'}</span>
+                <span className="text-[10px] font-bold font-mono-tabular text-amber-700 dark:text-amber-300 capitalize bg-amber-200/60 dark:bg-amber-900/60 px-1.5 py-0.5 rounded">
+                  {isLiveOverlayOpen
+                    ? `${liveFormatted} left`
+                    : `${latestLiveSession?.meta?.discipline || 'prayer'} (${latestLiveSession?.meta?.durationMins || 15}m)`}
                 </span>
               </p>
-              {latestLiveSession.meta?.focusText && (
+              {(latestLiveSession?.meta?.focusText || liveFocusText) && (
                 <p className="text-[10px] text-text-secondary truncate italic">
-                  &ldquo;{latestLiveSession.meta.focusText}&rdquo;
+                  &ldquo;{latestLiveSession?.meta?.focusText || liveFocusText}&rdquo;
                 </p>
               )}
             </div>
@@ -1440,11 +1551,17 @@ export default function BuddyChatPage() {
 
           <button
             type="button"
-            onClick={() => handleJoinSession(latestLiveSession)}
+            onClick={() => {
+              if (isLiveOverlayOpen) {
+                setIsLiveMinimized(false)
+              } else if (latestLiveSession) {
+                handleJoinSession(latestLiveSession)
+              }
+            }}
             className="px-4 py-1.5 rounded-full bg-[#FBBF24] hover:bg-[#f5b318] text-[#1A1610] font-black text-xs shadow-sm flex items-center gap-1.5 shrink-0 active:scale-95 transition-all cursor-pointer"
           >
             <Play size={13} weight="fill" />
-            <span>{isLiveOverlayOpen ? 'View Altar' : 'Join Altar'}</span>
+            <span>{isLiveOverlayOpen ? 'Return to Altar' : 'Join Altar'}</span>
           </button>
         </div>
       )}
@@ -2297,9 +2414,9 @@ export default function BuddyChatPage() {
       />
 
       {/* ========================================================================= */}
-      {/* 5. THE LIVE 1-ON-1 OVERLAY UI                                             */}
+      {/* 5. THE LIVE 1-ON-1 OVERLAY UI (ULTRA-MINIMAL SANCTUARY LAYOUT)            */}
       {/* ========================================================================= */}
-      {isLiveOverlayOpen && (() => {
+      {isLiveOverlayOpen && !isLiveMinimized && (() => {
         // Active timeline segment computation
         let accumulatedSecs = 0
         let activeSegIndex = 0
@@ -2324,147 +2441,199 @@ export default function BuddyChatPage() {
 
         return (
           <div className="fixed inset-0 z-50 bg-[#0E0E0E] text-white p-5 sm:p-6 flex flex-col justify-between animate-in slide-in-from-bottom duration-300">
-            {/* Top Bar: Sync Badge, Audio Control, Avatars & Exit */}
-            {/* Top Bar: Live Status & Controls */}
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                {isBuddyPresentInRoom ? (
-                  <span className="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 text-xs font-black flex items-center gap-1.5 animate-in fade-in">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                    <span>LIVE 2-WAY SYNC</span>
-                  </span>
-                ) : (
-                  <span className="px-3 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-400 text-xs font-black flex items-center gap-1.5 animate-in fade-in">
-                    <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-                    <span>WAITING FOR BUDDY</span>
-                  </span>
-                )}
+            {/* Ultra-Clean Top Bar: Minimize | Status Pill | Audio Settings Icon */}
+            <div className="flex items-center justify-between gap-2 relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsLiveAudioMenuOpen(false)
+                  setIsLiveMinimized(true)
+                }}
+                className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/15 text-white/85 text-xs font-bold flex items-center gap-1 transition-all cursor-pointer"
+                title="Minimize back to chat (keeps session running)"
+              >
+                <CaretLeft size={15} weight="bold" />
+                <span>Chat</span>
+              </button>
 
-                {/* Ambient Sound Mute/Unmute Toggle Button */}
+              {isBuddyPresentInRoom ? (
+                <span className="px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+                  <span>Live Sync</span>
+                </span>
+              ) : (
+                <span className="px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                  <span>Waiting</span>
+                </span>
+              )}
+
+              {/* Compact Audio Controls Menu (Ambiance + Speaker tucked cleanly inside) */}
+              <div className="relative">
                 <button
                   type="button"
-                  onClick={() => {
-                    const nextMuted = ambientSound.toggleMute()
-                    setIsAmbientMuted(nextMuted)
-                  }}
-                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                    !isAmbientMuted
-                      ? 'bg-[#FBBF24]/20 border-[#FBBF24]/40 dark:border-amber-500/30 text-[#FBBF24]'
-                      : 'bg-card/10 border-white/20 text-white/50 hover:text-white'
+                  onClick={() => setIsLiveAudioMenuOpen((v) => !v)}
+                  className={`p-2 rounded-full border transition-all cursor-pointer ${
+                    isLiveAudioMenuOpen || !isAmbientMuted || isSpeakerMuted
+                      ? 'bg-[#FBBF24]/20 border-[#FBBF24]/45 text-[#FBBF24]'
+                      : 'bg-white/10 border-white/15 text-white/80 hover:text-white'
                   }`}
-                  title={!isAmbientMuted ? 'Mute Ambient Sound' : 'Enable Ambient Sound'}
+                  title="Audio & Ambiance Settings"
                 >
-                  {!isAmbientMuted ? <SpeakerHigh size={15} weight="bold" /> : <SpeakerSlash size={15} />}
-                  <span className="hidden sm:inline">{!isAmbientMuted ? 'Ambiance' : 'Ambiance Off'}</span>
+                  <Sliders size={17} weight="bold" />
                 </button>
 
-                {/* Voice Chat Speaker Output Mute/Unmute */}
-                <button
-                  type="button"
-                  onClick={() => toggleSpeaker()}
-                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                    !isSpeakerMuted
-                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
-                      : 'bg-card/10 border-white/20 text-white/50 hover:text-white'
-                  }`}
-                  title={!isSpeakerMuted ? 'Mute Incoming Room Audio' : 'Unmute Room Audio'}
-                >
-                  {!isSpeakerMuted ? <SpeakerHigh size={15} weight="fill" /> : <SpeakerSlash size={15} />}
-                  <span className="hidden sm:inline">{!isSpeakerMuted ? 'Voice: On' : 'Voice: Muted'}</span>
-                </button>
-              </div>
+                {isLiveAudioMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-40"
+                      onClick={() => setIsLiveAudioMenuOpen(false)}
+                    />
+                    <div className="absolute right-0 top-11 z-50 w-52 rounded-2xl bg-[#1A1815] border border-white/15 shadow-2xl p-2 space-y-1 animate-in zoom-in-95">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextMuted = ambientSound.toggleMute()
+                          setIsAmbientMuted(nextMuted)
+                        }}
+                        className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 flex items-center justify-between text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2">
+                          {!isAmbientMuted ? (
+                            <SpeakerHigh size={15} weight="fill" className="text-[#FBBF24]" />
+                          ) : (
+                            <SpeakerSlash size={15} className="text-white/50" />
+                          )}
+                          <span>Ambiance</span>
+                        </span>
+                        <span className={`text-[10px] font-black uppercase ${!isAmbientMuted ? 'text-[#FBBF24]' : 'text-white/40'}`}>
+                          {!isAmbientMuted ? 'On' : 'Off'}
+                        </span>
+                      </button>
 
-              {/* Present Avatars & Exit */}
-              <div className="flex items-center gap-3">
-                {isBuddyPresentInRoom ? (
-                  <div className="flex items-center -space-x-2 animate-in fade-in">
-                    <div
-                      className={`w-9 h-9 rounded-full bg-[#FBBF24] text-text-primary font-black text-xs flex items-center justify-center border-2 border-[#0E0E0E] dark:border-white/20 shadow-md transition-all ${
-                        isSelfSpeaking
-                          ? 'ring-4 ring-emerald-400 ring-offset-2 ring-offset-black scale-110 shadow-[0_0_15px_rgba(52,211,153,0.7)]'
-                          : 'ring-2 ring-emerald-400'
-                      }`}
-                      title={isSelfSpeaking ? 'You (Praying / Speaking)' : 'You (Present)'}
-                    >
-                      Me
+                      <button
+                        type="button"
+                        onClick={() => toggleSpeaker()}
+                        className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 flex items-center justify-between text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2">
+                          {!isSpeakerMuted ? (
+                            <SpeakerHigh size={15} weight="fill" className="text-emerald-400" />
+                          ) : (
+                            <SpeakerSlash size={15} className="text-rose-400" />
+                          )}
+                          <span>Voice Speaker</span>
+                        </span>
+                        <span className={`text-[10px] font-black uppercase ${!isSpeakerMuted ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {!isSpeakerMuted ? 'On' : 'Muted'}
+                        </span>
+                      </button>
                     </div>
-                    <div
-                      className={`w-9 h-9 rounded-full bg-card text-text-primary font-black text-xs flex items-center justify-center border-2 border-[#0E0E0E] dark:border-white/20 shadow-md animate-in zoom-in-90 transition-all ${
-                        isBuddySpeaking
-                          ? 'ring-4 ring-emerald-400 ring-offset-2 ring-offset-black scale-110 shadow-[0_0_15px_rgba(52,211,153,0.7)]'
-                          : 'ring-2 ring-emerald-400'
-                      }`}
-                      title={isBuddySpeaking ? `${buddyName} (Praying / Speaking)` : `${buddyName} (Connected)`}
-                    >
-                      {buddyInitial}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1.5 animate-in fade-in">
-                    <div
-                      className={`w-9 h-9 rounded-full bg-[#FBBF24] text-text-primary font-black text-xs flex items-center justify-center border-2 border-[#0E0E0E] dark:border-white/20 shadow-md ${
-                        isSelfSpeaking ? 'ring-4 ring-emerald-400 scale-110' : 'ring-2 ring-emerald-400'
-                      }`}
-                      title="You (In Call)"
-                    >
-                      Me
-                    </div>
-                    <div
-                      className="w-9 h-9 rounded-full bg-transparent text-white/50 border-2 border-dashed border-white/30 flex items-center justify-center text-[11px] font-bold"
-                      title={`Waiting for ${buddyName} to join...`}
-                    >
-                      {buddyInitial}
-                    </div>
-                    <span className="text-[10px] text-amber-300/90 font-medium hidden md:inline ml-0.5">
-                      Waiting for {buddyName}...
-                    </span>
-                  </div>
+                  </>
                 )}
-
-                <button
-                  type="button"
-                  onClick={() => setShowEndConfirm(true)}
-                  className="py-1.5 px-3 rounded-xl bg-card/10 hover:bg-rose-600 text-white font-bold text-xs flex items-center gap-1 transition-all cursor-pointer"
-                >
-                  <X size={16} />
-                  <span>Exit</span>
-                </button>
               </div>
             </div>
 
-            {/* iPhone / Browser Autoplay Unlock Pill */}
-            {audioBlocked && (
-              <div className="flex justify-center -my-1 animate-in fade-in">
-                <button
-                  type="button"
-                  onClick={() => unlockAudio()}
-                  className="px-4 py-1.5 rounded-full bg-[#FBBF24] text-[#1A1610] text-xs font-black flex items-center gap-1.5 shadow-lg active:scale-95 transition-all cursor-pointer"
-                >
-                  <SpeakerHigh size={15} weight="fill" />
-                  <span>Tap to Enable Live Voice Audio</span>
-                </button>
-              </div>
-            )}
+            {/* Middle Sanctuary: Partner Presence Avatars, Big Countdown Ring & Focus/Bible */}
+            <div className="flex flex-col items-center justify-center space-y-5 my-auto">
+              {/* Side-by-side Partner Presence Avatars */}
+              <div className="flex flex-col items-center space-y-2">
+                <div className="flex items-center gap-4">
+                  <div className="flex flex-col items-center gap-1">
+                    <div
+                      className={`w-12 h-12 rounded-full overflow-hidden bg-[#FBBF24] text-[#1A1610] font-black text-sm flex items-center justify-center border-2 border-[#0E0E0E] shadow-md transition-all ${
+                        isSelfSpeaking
+                          ? 'ring-4 ring-emerald-400 ring-offset-2 ring-offset-[#0E0E0E] scale-105 shadow-[0_0_18px_rgba(52,211,153,0.65)]'
+                          : 'ring-2 ring-white/20'
+                      }`}
+                    >
+                      {myAvatar ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={myAvatar}
+                          alt="You"
+                          className="w-full h-full object-cover"
+                          onError={() => setMyAvatar(null)}
+                        />
+                      ) : (
+                        'Me'
+                      )}
+                    </div>
+                  </div>
 
-            {/* Speaking / Voice Connected Status Pill */}
-            {(isSelfSpeaking || isBuddySpeaking || activePeers.length > 0) && (
-              <div className="flex justify-center -my-2 animate-in fade-in">
-                <span className="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold flex items-center gap-1.5 shadow-sm">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                  <span>
-                    {isBuddySpeaking
-                      ? `${buddyName} is speaking...`
-                      : isSelfSpeaking
-                      ? 'You are speaking...'
-                      : 'Voice connected'}
-                  </span>
-                </span>
-              </div>
-            )}
+                  <div className="flex flex-col items-center gap-1">
+                    {isBuddyPresentInRoom ? (
+                      <div
+                        className={`w-12 h-12 rounded-full overflow-hidden bg-white text-[#1A1610] font-black text-sm flex items-center justify-center border-2 border-[#0E0E0E] shadow-md transition-all ${
+                          isBuddySpeaking
+                            ? 'ring-4 ring-emerald-400 ring-offset-2 ring-offset-[#0E0E0E] scale-105 shadow-[0_0_18px_rgba(52,211,153,0.65)]'
+                            : 'ring-2 ring-emerald-400/80'
+                        }`}
+                      >
+                        {buddyAvatar ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={buddyAvatar}
+                            alt={buddyName}
+                            className="w-full h-full object-cover"
+                            onError={() => setBuddyAvatar(null)}
+                          />
+                        ) : (
+                          buddyInitial
+                        )}
+                      </div>
+                    ) : (
+                      <div className="w-12 h-12 rounded-full overflow-hidden bg-white/5 text-white/45 border-2 border-dashed border-white/25 font-bold text-sm flex items-center justify-center">
+                        {buddyAvatar ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={buddyAvatar}
+                            alt={buddyName}
+                            className="w-full h-full object-cover opacity-45"
+                            onError={() => setBuddyAvatar(null)}
+                          />
+                        ) : (
+                          buddyInitial
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
 
-            {/* Middle Section: Stopwatch Ring & Contextual Study / Prayer Phase Card */}
-            <div className="flex flex-col items-center justify-center space-y-4 my-auto">
-              {/* Circular Stopwatch */}
+                <p className="text-[11px] font-bold text-white/75 flex items-center gap-1.5">
+                  {isBuddySpeaking ? (
+                    <>
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                      <span className="text-emerald-300">{buddyName} is speaking...</span>
+                    </>
+                  ) : isSelfSpeaking ? (
+                    <>
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                      <span className="text-emerald-300">You are speaking...</span>
+                    </>
+                  ) : isBuddyPresentInRoom ? (
+                    <span className="text-emerald-300/90">
+                      Connected with {buddyName}{activePeers.length > 0 ? ' • Voice live' : ''}
+                    </span>
+                  ) : (
+                    <span className="text-amber-300/90">Waiting for {buddyName} to join...</span>
+                  )}
+                </p>
+
+                {/* iPhone / Browser Autoplay Unlock Pill (only when blocked) */}
+                {audioBlocked && (
+                  <button
+                    type="button"
+                    onClick={() => unlockAudio()}
+                    className="px-4 py-1.5 rounded-full bg-[#FBBF24] text-[#1A1610] text-xs font-black flex items-center gap-1.5 shadow-lg active:scale-95 transition-all cursor-pointer"
+                  >
+                    <SpeakerHigh size={15} weight="fill" />
+                    <span>Tap to Enable Live Voice Audio</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Circular Countdown Ring */}
               <div className="relative w-56 h-56 sm:w-64 sm:h-64 flex items-center justify-center">
                 <svg className="w-full h-full transform -rotate-90" viewBox="0 0 200 200">
                   <circle
@@ -2525,25 +2694,36 @@ export default function BuddyChatPage() {
                 </div>
               )}
 
-              {/* Prayer Mode: Guided Timeline Phase Card or Plain Focus */}
+              {/* Prayer Mode: Guided Timeline Phase Card or Plain Focus + Pull-out Bible Button */}
               {liveDiscipline === 'prayer' && (
-                liveTimelineSegments.length > 0 && activeSeg ? (
-                  <div className="p-4 rounded-3xl bg-card/10 backdrop-blur-md border border-white/20 text-center max-w-sm w-full space-y-2 shadow-xl animate-in fade-in">
-                    <div className="flex items-center justify-between text-[11px] font-bold text-[#FBBF24] uppercase tracking-wider">
-                      <span>Phase {activeSegIndex + 1} of {liveTimelineSegments.length}</span>
-                      <span className="font-mono-tabular">
-                        {Math.floor(activeSegSecsLeft / 60)}:{(activeSegSecsLeft % 60).toString().padStart(2, '0')} left
-                      </span>
+                <div className="flex flex-col items-center space-y-2.5 max-w-sm w-full">
+                  {liveTimelineSegments.length > 0 && activeSeg ? (
+                    <div className="p-4 rounded-3xl bg-card/10 backdrop-blur-md border border-white/20 text-center max-w-sm w-full space-y-2 shadow-xl animate-in fade-in">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-[#FBBF24] uppercase tracking-wider">
+                        <span>Phase {activeSegIndex + 1} of {liveTimelineSegments.length}</span>
+                        <span className="font-mono-tabular">
+                          {Math.floor(activeSegSecsLeft / 60)}:{(activeSegSecsLeft % 60).toString().padStart(2, '0')} left
+                        </span>
+                      </div>
+                      <p className="text-sm font-bold text-white leading-snug">
+                        {activeSeg.type === 'scripture' ? `📖 ${activeSeg.reference}` : activeSeg.prompt}
+                      </p>
                     </div>
-                    <p className="text-sm font-bold text-white leading-snug">
-                      {activeSeg.type === 'scripture' ? `📖 ${activeSeg.reference}` : activeSeg.prompt}
-                    </p>
-                  </div>
-                ) : liveFocusText ? (
-                  <div className="p-3.5 rounded-2xl bg-card/10 backdrop-blur-md border border-white/20 text-xs italic text-slate-200 max-w-xs text-center shadow-lg">
-                    &ldquo;{liveFocusText}&rdquo;
-                  </div>
-                ) : null
+                  ) : liveFocusText ? (
+                    <div className="p-3.5 rounded-2xl bg-card/10 backdrop-blur-md border border-white/20 text-xs italic text-slate-200 max-w-xs text-center shadow-lg">
+                      &ldquo;{liveFocusText}&rdquo;
+                    </div>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    onClick={() => setIsBibleReaderOpen(true)}
+                    className="px-4 py-2 rounded-full bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-[#FBBF24] flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
+                  >
+                    <BookOpen size={15} weight="bold" />
+                    <span>Open Bible</span>
+                  </button>
+                </div>
               )}
             </div>
 
@@ -2871,10 +3051,106 @@ export default function BuddyChatPage() {
         </div>
       )}
 
+      {/* Custom Nudge Composer Modal */}
+      {isNudgeModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-in fade-in"
+        >
+          <div className="w-full max-w-sm bg-surface border border-border rounded-3xl p-5 space-y-4 shadow-2xl animate-in zoom-in-95">
+            <div className="flex items-center justify-between pb-2 border-b border-border">
+              <div className="flex items-center gap-2">
+                <span className="w-8 h-8 rounded-full bg-[#FBBF24] text-[#1A1610] flex items-center justify-center shrink-0">
+                  <HandWaving size={17} weight="fill" />
+                </span>
+                <div>
+                  <h3 className="text-sm font-black text-text-primary">Nudge {buddyName}</h3>
+                  <p className="text-[10px] text-text-secondary">Add a note or Scripture (optional)</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsNudgeModalOpen(false)}
+                className="p-1.5 rounded-xl text-text-secondary hover:text-text-primary hover:bg-card cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <textarea
+                rows={3}
+                value={nudgeComment}
+                onChange={(e) => setNudgeComment(e.target.value)}
+                placeholder="Write a quick encouragement (or leave blank for a simple nudge)..."
+                className="w-full px-3.5 py-2.5 rounded-2xl bg-card border border-border text-xs text-text-primary focus:outline-none focus:border-[#FBBF24] resize-none"
+              />
+
+              {nudgeScripture ? (
+                <div className="p-3 rounded-2xl bg-amber-500/10 border border-[#FBBF24]/40 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-black text-[#D97706] dark:text-[#FBBF24] flex items-center gap-1.5">
+                      <BookOpen size={13} weight="fill" />
+                      <span>{nudgeScripture.verseReference}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setNudgeScripture(null)}
+                      className="text-text-secondary hover:text-rose-500 p-0.5 cursor-pointer"
+                      title="Remove scripture"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <p className="text-[11px] italic text-text-secondary line-clamp-3">
+                    &ldquo;{nudgeScripture.verseText}&rdquo;
+                  </p>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPickingNudgeScripture(true)
+                    setIsScripturePickerOpen(true)
+                  }}
+                  className="w-full py-2.5 px-3 rounded-2xl bg-card border border-dashed border-border hover:border-[#FBBF24] text-xs font-bold text-text-secondary hover:text-text-primary flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <BookOpen size={15} className="text-[#FBBF24]" />
+                  <span>Attach a Scripture (optional)</span>
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setIsNudgeModalOpen(false)}
+                className="py-2.5 rounded-2xl bg-card border border-border text-xs font-bold text-text-secondary cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={sendingNudge}
+                onClick={handleSendNudge}
+                className="py-2.5 rounded-2xl bg-[#FBBF24] hover:bg-[#F59E0B] text-[#1A1610] text-xs font-black flex items-center justify-center gap-1.5 shadow-sm active:scale-95 transition-all cursor-pointer disabled:opacity-60"
+              >
+                <HandWaving size={15} weight="fill" />
+                <span>Send Nudge</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Scripture Picker Modal */}
       <ScripturePicker
         isOpen={isScripturePickerOpen}
-        onClose={() => setIsScripturePickerOpen(false)}
+        onClose={() => {
+          setIsScripturePickerOpen(false)
+          setIsPickingNudgeScripture(false)
+        }}
         onSelect={handleSelectScripture}
       />
     </div>

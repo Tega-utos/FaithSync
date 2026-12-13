@@ -196,6 +196,17 @@ export default function SyncPage() {
   }
 
   const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set())
+  const [copiedGroupCodeId, setCopiedGroupCodeId] = useState<string | null>(null)
+
+  const handleCopyGroupCode = async (e: React.MouseEvent, groupId: string, code: string) => {
+    e.preventDefault()
+    e.stopPropagation()
+    try {
+      await navigator.clipboard.writeText(code)
+    } catch {}
+    setCopiedGroupCodeId(groupId)
+    setTimeout(() => setCopiedGroupCodeId(null), 2000)
+  }
 
   // Global lightweight presence channel so buddy cards show real Live now / Online / Offline status
   useEffect(() => {
@@ -214,6 +225,22 @@ export default function SyncPage() {
       .on('presence', { event: 'sync' }, syncOnline)
       .on('presence', { event: 'join' }, syncOnline)
       .on('presence', { event: 'leave' }, syncOnline)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'group_messages' },
+        () => {
+          invalidateMemoryCache()
+          mutateGroups()
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'messages' },
+        () => {
+          invalidateMemoryCache()
+          mutateBuddies()
+        }
+      )
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
           await channel.track({ userId: currentUser.id, onlineAt: new Date().toISOString() })
@@ -955,9 +982,33 @@ export default function SyncPage() {
                       </p>
                     </div>
 
-                    <span className="text-[10px] font-mono font-bold text-[#FBBF24] bg-[#FDF9F1] dark:bg-amber-950/30 px-2 py-0.5 rounded-md border border-[#FBBF24]/35">
-                      {group.code || 'SYNC GROUP'}
-                    </span>
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) =>
+                          handleCopyGroupCode(e, group.id, group.code || `SYNC-${group.id.slice(0, 6).toUpperCase()}`)
+                        }
+                        className="text-[10px] font-mono font-bold text-[#FBBF24] bg-[#FDF9F1] dark:bg-amber-950/30 hover:bg-amber-500/20 px-2.5 py-1 rounded-lg border border-[#FBBF24]/40 flex items-center gap-1.5 transition-colors cursor-pointer"
+                        title="Tap to copy group Sync Code"
+                      >
+                        <span>
+                          {copiedGroupCodeId === group.id
+                            ? 'Copied ✓'
+                            : group.code || `SYNC-${group.id.slice(0, 6).toUpperCase()}`}
+                        </span>
+                        {copiedGroupCodeId === group.id ? (
+                          <Check size={11} weight="bold" className="text-emerald-500" />
+                        ) : (
+                          <Copy size={11} weight="bold" />
+                        )}
+                      </button>
+                      {group.isLive && (
+                        <span className="px-2.5 py-1 rounded-xl bg-rose-600 text-white text-[10px] font-black shadow-xs flex items-center gap-1">
+                          <Fire size={12} weight="fill" className="text-amber-300" />
+                          <span>Join Live</span>
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex items-center justify-between pt-3 mt-2 border-t border-border-light">

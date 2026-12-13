@@ -73,13 +73,16 @@ export async function updateSession(request: NextRequest) {
     }
   )
 
-  // Verify actual user session with error guard so transient network hiccups never break page loads
+  // Fast local session check (<1ms) so every navigation click doesn't block on a remote HTTPS auth round-trip.
+  // Authoritative writes & API routes (/api/*) continue to verify with supabase.auth.getUser() on the server.
   let user = null
   try {
-    const { data } = await supabase.auth.getUser()
-    user = data?.user ?? null
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+    user = session?.user ?? null
   } catch (err) {
-    console.warn('Middleware auth.getUser network error:', err)
+    console.warn('Middleware auth.getSession error:', err)
     if (isPublicAuthRoute || pathname === '/onboarding') {
       return supabaseResponse
     }

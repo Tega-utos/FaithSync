@@ -13,33 +13,38 @@ interface BuddiesDataResult {
   userId: string | null
 }
 
+const EMPTY_BUDDIES: BuddyConnectionItem[] = []
+
 export function useBuddiesData() {
   const { data, error, isLoading, isValidating, mutate } = useSWR<BuddiesDataResult | null>(
     BUDDIES_CACHE_KEY,
     async () => {
       const supabase = createClient()
-      const { data: { user } } = await supabase.auth.getUser()
+      const {
+        data: { session },
+      } = await supabase.auth.getSession()
+      const user = session?.user
       if (!user) return null
 
-      const res = await getMyBuddies(user.id, true)
+      const res = await getMyBuddies(user.id, false)
       return {
         ...res,
         userId: user.id,
       }
     },
     {
-      revalidateOnFocus: true,
+      revalidateOnFocus: false,
       revalidateOnReconnect: true,
-      dedupingInterval: 8_000,
+      dedupingInterval: 15_000,
       keepPreviousData: true,
     }
   )
 
   return {
     buddiesData: data || null,
-    activeBuddies: data?.active || [],
-    incomingRequests: data?.pendingIncoming || [],
-    outgoingRequests: data?.pendingOutgoing || [],
+    activeBuddies: data?.active ?? EMPTY_BUDDIES,
+    incomingRequests: data?.pendingIncoming ?? EMPTY_BUDDIES,
+    outgoingRequests: data?.pendingOutgoing ?? EMPTY_BUDDIES,
     userId: data?.userId || null,
     error,
     isLoading: isLoading && !data, // Only true loading on cold first fetch

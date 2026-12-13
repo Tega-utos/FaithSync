@@ -16,7 +16,14 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json()
-    const { buddyId: rawBuddyId, connectionId, buddyConnectionId, content } = body
+    const {
+      buddyId: rawBuddyId,
+      connectionId,
+      buddyConnectionId,
+      content,
+      verseReference,
+      verseText,
+    } = body
     const lookupConnId = connectionId || buddyConnectionId
 
     let recipientId: string | null = rawBuddyId || null
@@ -36,7 +43,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Missing buddy info' }, { status: 400 })
     }
 
-    // 1. Verify accepted buddy connection (and reject Square connections)
+    // 1. Verify accepted buddy connection, permissions & resolve/create buddy_chats.id
     const resolved = await resolveBuddyConnectionAndChat(supabase, user.id, recipientId)
     if (resolved.error || !resolved.data) {
       return NextResponse.json(
@@ -45,38 +52,81 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    if (resolved.data.isSquareConnection) {
+    const { chatId, isSquareConnection, connection } = resolved.data
+
+    if (isSquareConnection) {
       return NextResponse.json(
         { error: 'Nudges are disabled for Square Connections.' },
         { status: 403 }
       )
     }
 
-    // 2. Resolve sender display name
+    if (connection?.permissions?.allowNudge === false) {
+      return NextResponse.json(
+        { error: 'Nudges are currently paused in this partnership’s Permissions & Settings.' },
+        { status: 403 }
+      )
+    }
+
+    // 2. Resolve sender display name & optional comment/scripture (no forced default verse)
     const senderName = await resolveSenderDisplayName(supabase, user)
+    const cleanRef = typeof verseReference === 'string' && verseReference.trim() ? verseReference.trim() : undefined
+    const cleanVerseText = typeof verseText === 'string' && verseText.trim() ? verseText.trim() : undefined
     const nudgeText =
       typeof content === 'string' && content.trim()
         ? content.trim()
-        : 'Keep showing up in prayer & Scripture today!'
+        : cleanRef
+        ? `Sent you an encouragement with ${cleanRef}`
+        : 'Keep showing up today!'
 
-    // 3. Dispatch reliable In-App + Web Push alert WITHOUT cluttering the chat screen
-    const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
-    await dispatchServerNotification({
-      supabase,
-      senderId: user.id,
-      senderName,
-      targetUserIds: [recipientId],
-      type: 'nudge',
-      title: `${senderName} nudged you! 👋`,
-      message: nudgeText,
-      url: `/buddy-chat/${user.id}`,
-      icon: 'hand_waving',
-    })
+    const nudgeMeta: Record<string, any> = { senderName }
+    if (cleanRef) nudgeMeta.verseReference = cleanRef
+    if (cleanVerseText) nudgeMeta.verseText = cleanVerseText
+
+    // 3. Persist genuine in-chat nudge memo in public.messages (visible to both buddies)
+    const { data: newMsg, error: msgError } = await (supabase.from('messages') as any)
+      .insert({
+        chat_id: chatId,
+        sender_id: user.id,
+        recipient_id: recipientId,
+        content: nudgeText,
+        message_type: 'nudge',
+        meta: nudgeMeta,
+        created_at: new Date().toISOString(),
+      })
+      .select('id, chat_id, sender_id, recipient_id, content, message_type, meta, created_at')
+      .single()
+
+    if (msgError) {
+      console.error('Nudge message insert error:', msgError)
+      return NextResponse.json(
+        { error: msgError.message || 'Failed to save nudge memo.' },
+        { status: 500 }
+      )
+    }
+
+    // 4. Dispatch In-App + Web Push notification to recipient
+    try {
+      const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
+      await dispatchServerNotification({
+        supabase,
+        senderId: user.id,
+        senderName,
+        targetUserIds: [recipientId],
+        type: 'nudge',
+        title: `${senderName} nudged you! 👋`,
+        message: nudgeText,
+        url: `/buddy-chat/${user.id}`,
+        icon: 'hand_waving',
+      })
+    } catch (notifErr) {
+      console.error('Nudge notification error (non-fatal):', notifErr)
+    }
 
     return NextResponse.json({
       success: true,
       senderName,
-      message: nudgeText,
+      message: newMsg,
     })
   } catch (err: any) {
     console.error('Buddy nudge error:', err)

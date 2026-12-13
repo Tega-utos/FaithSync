@@ -8,11 +8,11 @@ export const DASHBOARD_CACHE_KEY = 'dashboard_data'
 export function useDashboardData() {
   const { data, error, isLoading, isValidating, mutate } = useSWR<DashboardData | null>(
     DASHBOARD_CACHE_KEY,
-    () => fetchDashboardData(true),
+    () => fetchDashboardData(false),
     {
-      revalidateOnFocus: true,
+      revalidateOnFocus: false,
       revalidateOnReconnect: true,
-      dedupingInterval: 8_000,
+      dedupingInterval: 15_000,
       keepPreviousData: true,
     }
   )

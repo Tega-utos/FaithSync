@@ -31,6 +31,7 @@ import {
 } from '@/components/timer/PrayerFocusTimelineBuilder'
 import { ClockInTimerDial } from '@/components/timer/ClockInTimerDial'
 import { ActiveTimelineFocus } from '@/components/timer/ActiveTimelineFocus'
+import { LiveSessionBibleReader } from '@/components/bible/LiveSessionBibleReader'
 import {
   startLockScreenSession,
   stopLockScreenSession,
@@ -79,6 +80,7 @@ export default function ClockInPage() {
     },
   ])
   const [isTimelineBuilderOpen, setIsTimelineBuilderOpen] = useState(false)
+  const [isBibleReaderOpen, setIsBibleReaderOpen] = useState(false)
 
   const [showSummary, setShowSummary] = useState(false)
   const [summaryData, setSummaryData] = useState<TimerSessionData | null>(null)
@@ -119,6 +121,53 @@ export default function ClockInPage() {
   }, [isRunning])
 
   const activeSessionIdRef = useRef<string | null>(null)
+  const autoStartedFromBibleRef = useRef(false)
+
+  // Launch straight into timer with selected Bible scripture as the active timeline focus
+  useEffect(() => {
+    if (typeof window === 'undefined' || autoStartedFromBibleRef.current || isTimerActive) return
+    const params = new URLSearchParams(window.location.search)
+    const focusParam = params.get('focus')?.trim()
+    if (!focusParam) return
+
+    autoStartedFromBibleRef.current = true
+    const discParam = params.get('discipline') === 'prayer' ? 'prayer' : 'study'
+    const versionParam = params.get('version') || 'web'
+    const verseTextParam = params.get('verseText')?.trim() || undefined
+    const shouldAutoStart = params.get('autoStart') === 'true'
+
+    const scriptureSegment: TimelineSegment = {
+      id: `seg-bible-${Date.now()}`,
+      type: 'scripture',
+      durationMinutes: 15,
+      reference: focusParam,
+      versionId: versionParam,
+      verseText: verseTextParam,
+    }
+
+    setSelectedDiscipline(discParam)
+    setFocusMode('timeline')
+    setFocusInput(focusParam)
+    setTimelineSegments([scriptureSegment])
+
+    if (shouldAutoStart) {
+      requestSessionNotificationPermission()
+      startTimer(
+        discParam,
+        'stopwatch',
+        15,
+        focusParam,
+        'Seeking',
+        'timeline',
+        [scriptureSegment]
+      )
+      startLockScreenSession(discParam, focusParam)
+      requestScreenWakeLock()
+
+      // Clean query params so reload doesn't re-trigger
+      router.replace('/clock-in')
+    }
+  }, [isTimerActive, startTimer, router])
 
   const handleStart = async () => {
     // Request permission in context
@@ -295,9 +344,15 @@ export default function ClockInPage() {
   }
 
   return (
-    <div className="command-center-container px-4 sm:px-6 pt-3 pb-32 sm:pb-36 min-h-[92vh] flex flex-col justify-between">
-      {/* Top Header */}
-      <div className="flex items-center justify-between min-h-[44px]">
+    <div
+      className={
+        isTimerActive
+          ? 'fixed inset-0 z-50 bg-surface dark:bg-[#0E0E0E] px-5 sm:px-8 py-6 flex flex-col justify-between overflow-y-auto'
+          : 'command-center-container px-4 sm:px-6 pt-3 pb-32 sm:pb-36 min-h-[92vh] flex flex-col justify-between'
+      }
+    >
+      {/* Top Header (Ultra-minimal when timer is active; full header in setup) */}
+      <div className="flex items-center justify-between min-h-[44px] max-w-md w-full mx-auto">
         {!isTimerActive ? (
           <button
             type="button"
@@ -308,18 +363,21 @@ export default function ClockInPage() {
             <span>Home</span>
           </button>
         ) : (
-          <div className="w-16" />
+          <div className="w-12" />
         )}
 
         <h1 className="text-lg sm:text-xl font-bold tracking-tight text-text-primary">
           {isTimerActive ? (
-            <span className="flex items-center gap-1.5 capitalize text-text-primary dark:text-[#F5F1E8]">
+            <span className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-card dark:bg-[#1C1813] border border-border dark:border-[#332E26] text-xs font-black uppercase tracking-wider capitalize text-text-primary dark:text-[#F5F1E8]">
               {session.discipline === 'prayer' ? (
-                <HandsPraying size={18} weight="fill" className="text-[#FBBF24]" />
+                <HandsPraying size={15} weight="fill" className="text-[#FBBF24]" />
               ) : (
-                <BookOpen size={18} className="text-[#FBBF24]" />
+                <BookOpen size={15} className="text-[#FBBF24]" />
               )}
-              <span className="font-bold">{session.discipline}</span>
+              <span>{session.discipline}</span>
+              {isPaused && (
+                <span className="ml-1 text-[10px] text-amber-500 font-bold">• Paused</span>
+              )}
             </span>
           ) : (
             'Start Session'
@@ -336,7 +394,7 @@ export default function ClockInPage() {
             <span className="hidden sm:inline">History</span>
           </Link>
         ) : (
-          <div className="w-8" />
+          <div className="w-12" />
         )}
       </div>
 
@@ -448,11 +506,34 @@ export default function ClockInPage() {
         <ActiveTimelineFocus session={session} />
       )}
 
-      {/* Central High-Precision Isolated Circular Timer Dial */}
-      <ClockInTimerDial session={session} />
+      {/* Central High-Precision Isolated Circular Timer Dial + Pull-out Bible Button */}
+      <div className="flex flex-col items-center space-y-4 my-auto">
+        <ClockInTimerDial session={session} />
+
+        {isTimerActive && (
+          <button
+            type="button"
+            onClick={() => setIsBibleReaderOpen(true)}
+            className="px-4 py-2 rounded-full bg-card dark:bg-[#1C1813] border border-border dark:border-[#332E26] hover:border-[#FBBF24] text-xs font-bold text-text-primary dark:text-[#F5F1E8] flex items-center gap-1.5 shadow-xs active:scale-95 transition-all cursor-pointer"
+          >
+            <BookOpen size={15} weight="bold" className="text-[#FBBF24]" />
+            <span>Open Bible</span>
+          </button>
+        )}
+
+        {/* Overnight / Background Cap Check-In Prompt */}
+        {isTimerActive && session.backgroundCapReached && (
+          <div className="w-full max-w-sm p-4 rounded-2xl bg-amber-500/10 border border-[#FBBF24]/45 text-center space-y-2 animate-in fade-in">
+            <p className="text-xs font-black text-text-primary">Welcome back — still praying?</p>
+            <p className="text-[11px] text-text-secondary leading-snug">
+              We paused your clock automatically after your target + 15m grace so it wouldn&apos;t run passively overnight. Tap Resume to keep going, or End Session to save.
+            </p>
+          </div>
+        )}
+      </div>
 
       {/* Controls */}
-      <div className="space-y-3 pt-2">
+      <div className={`space-y-3 pt-2 ${isTimerActive ? 'max-w-md w-full mx-auto' : ''}`}>
         {!isTimerActive ? (
           <div className="space-y-2.5">
             <button
@@ -515,6 +596,12 @@ export default function ClockInPage() {
         onApplyTimeline={(segs, totalMins) => {
           setTimelineSegments(segs)
         }}
+      />
+
+      <LiveSessionBibleReader
+        isOpen={isBibleReaderOpen}
+        onClose={() => setIsBibleReaderOpen(false)}
+        initialReference={focusInput || 'Psalm 23'}
       />
 
       <SessionSummaryModal

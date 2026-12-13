@@ -59,6 +59,7 @@ export interface ResolvedBuddyChat {
     buddy_id: string
     status: string
     connection_type?: string | null
+    permissions?: Record<string, any> | null
     created_at?: string | null
     updated_at?: string | null
   }

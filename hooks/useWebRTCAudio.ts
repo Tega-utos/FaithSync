@@ -305,11 +305,15 @@ export function useWebRTCAudio({
         )
       }
 
-      // Add local audio tracks if available
-      if (localStreamRef.current) {
+      // Ensure an audio transceiver exists even if mic permission wasn't granted yet (allows smooth unmute renegotiation)
+      if (localStreamRef.current && localStreamRef.current.getAudioTracks().length > 0) {
         localStreamRef.current.getTracks().forEach((track) => {
           pc.addTrack(track, localStreamRef.current!)
         })
+      } else {
+        try {
+          pc.addTransceiver('audio', { direction: 'sendrecv' })
+        } catch {}
       }
 
       // Send local ICE candidates to peer
@@ -325,6 +329,16 @@ export function useWebRTCAudio({
               candidate: event.candidate.toJSON(),
             },
           })
+        }
+      }
+
+      pc.oniceconnectionstatechange = () => {
+        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          setActivePeers((prev) => (prev.includes(targetPeerId) ? prev : [...prev, targetPeerId]))
+        } else if (pc.iceConnectionState === 'failed') {
+          try {
+            pc.restartIce()
+          } catch {}
         }
       }
 
@@ -392,8 +406,23 @@ export function useWebRTCAudio({
         .on('broadcast', { event: 'peer_join' }, async ({ payload }) => {
           if (!payload || payload.senderId === userId) return
           const peerId = payload.senderId
-          // Existing member initiates offer to the newly arrived peer
-          createPeerConnection(peerId, true)
+          // Reply with peer_ack so both sides always see each other even on simultaneous joins
+          channel.send({
+            type: 'broadcast',
+            event: 'peer_ack',
+            payload: { senderId: userId, targetId: peerId, userName },
+          })
+          // Deterministic initiator (smaller userId sends offer — avoids SDP glare)
+          if (userId < peerId) {
+            createPeerConnection(peerId, true)
+          }
+        })
+        .on('broadcast', { event: 'peer_ack' }, async ({ payload }) => {
+          if (!payload || payload.targetId !== userId || payload.senderId === userId) return
+          const peerId = payload.senderId
+          if (userId < peerId) {
+            createPeerConnection(peerId, true)
+          }
         })
         .on('broadcast', { event: 'offer' }, async ({ payload }) => {
           if (!payload || payload.targetId !== userId) return
@@ -474,11 +503,19 @@ export function useWebRTCAudio({
         })
         .subscribe((status) => {
           if (status === 'SUBSCRIBED') {
-            channel.send({
-              type: 'broadcast',
-              event: 'peer_join',
-              payload: { senderId: userId, userName },
-            })
+            const announce = () => {
+              if (!isMounted || !channelRef.current) return
+              channel.send({
+                type: 'broadcast',
+                event: 'peer_join',
+                payload: { senderId: userId, userName },
+              })
+            }
+            announce()
+            // Retry announce once after 2s in case peers subscribed simultaneously
+            setTimeout(() => {
+              if (peerConnectionsRef.current.size === 0) announce()
+            }, 2000)
           }
         })
     }

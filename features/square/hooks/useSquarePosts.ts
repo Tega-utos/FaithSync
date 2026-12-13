@@ -5,6 +5,7 @@ import { createClient } from '@/lib/supabase/client'
 import { calculateUserStreak } from '@/lib/utils/streak'
 
 export const SQUARE_CACHE_KEY = 'square_feed_posts'
+const EMPTY_POSTS: SquarePostItem[] = []
 
 export interface SquarePostItem {
   id: string
@@ -81,7 +82,6 @@ export async function fetchSquarePosts(): Promise<SquarePostItem[]> {
       profiles:user_id (
         id,
         display_name,
-        full_name,
         username,
         avatar_url,
         church
@@ -120,7 +120,7 @@ export async function fetchSquarePosts(): Promise<SquarePostItem[]> {
   if (userIdsToFetch.length > 0) {
     const { data: profileRows } = await (supabase
       .from('profiles') as any)
-      .select('id, display_name, full_name, username, avatar_url, church, email')
+      .select('id, display_name, username, avatar_url, church')
       .in('id', userIdsToFetch)
 
     ;(profileRows || []).forEach((pr: any) => {
@@ -271,7 +271,7 @@ export function useSquarePosts() {
   )
 
   return {
-    posts: data || [],
+    posts: data ?? EMPTY_POSTS,
     error,
     isLoading: isLoading && !data,
     isValidating,

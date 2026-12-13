@@ -76,16 +76,32 @@ interface GroupChatMessage {
 }
 
 function mergeGroupServerMessages(prev: GroupChatMessage[], fresh: GroupChatMessage[]): GroupChatMessage[] {
-  const freshIds = new Set(fresh.map((m) => m.id))
-  const inFlight = prev.filter((m) => m.id.startsWith('temp-') && !freshIds.has(m.id))
-  if (inFlight.length === 0) return fresh
-  return [...fresh, ...inFlight]
+  const seen = new Set<string>()
+  const dedupedFresh: GroupChatMessage[] = []
+  for (const m of fresh) {
+    if (!seen.has(m.id)) {
+      seen.add(m.id)
+      dedupedFresh.push(m)
+    }
+  }
+  const inFlight = prev.filter((m) => m.id.startsWith('temp-') && !seen.has(m.id))
+  if (inFlight.length === 0) return dedupedFresh
+  return [...dedupedFresh, ...inFlight]
+}
+
+function replaceGroupOptimisticMessage(
+  prev: GroupChatMessage[],
+  tempId: string,
+  saved: GroupChatMessage
+): GroupChatMessage[] {
+  return [...prev.filter((m) => m.id !== tempId && m.id !== saved.id), saved]
 }
 
 interface Participant {
   id: string
   name: string
   initial: string
+  avatarUrl?: string | null
   isHost: boolean
   isSpeaking: boolean
   isMuted: boolean
@@ -122,6 +138,7 @@ export default function GroupChatPage() {
 
   const [loading, setLoading] = useState(true)
   const [currentUser, setCurrentUser] = useState<any>(null)
+  const [myAvatar, setMyAvatar] = useState<string | null>(null)
   const [groupName, setGroupName] = useState('Faith Group')
   const [memberCount, setMemberCount] = useState(1)
   const [isGroupLive, setIsGroupLive] = useState(false)
@@ -178,6 +195,8 @@ export default function GroupChatPage() {
 
   // Live Cohort Overlay State (Multi-Peer WebRTC Voice Devotion Room + Server-Anchored Wall-Clock)
   const [isLiveOverlayOpen, setIsLiveOverlayOpen] = useState(false)
+  const [isLiveMinimized, setIsLiveMinimized] = useState(false)
+  const [isLiveAudioMenuOpen, setIsLiveAudioMenuOpen] = useState(false)
   const [isHostUser, setIsHostUser] = useState(false)
   const [liveDiscipline, setLiveDiscipline] = useState<'prayer' | 'study'>('study')
   const [liveDurationSecs, setLiveDurationSecs] = useState(0)
@@ -186,6 +205,7 @@ export default function GroupChatPage() {
   const [liveTimelineSegments, setLiveTimelineSegments] = useState<TimelineSegment[]>([])
   const [liveStartedAtMs, setLiveStartedAtMs] = useState<number | null>(null)
   const [activeLiveMessageId, setActiveLiveMessageId] = useState<string | null>(null)
+  const [activeLiveHostId, setActiveLiveHostId] = useState<string | null>(null)
   const [hasReachedLiveTarget, setHasReachedLiveTarget] = useState(false)
   const targetChimePlayedRef = useRef(false)
   const [floatingNudges, setFloatingNudges] = useState<FloatingNudge[]>([])
@@ -266,20 +286,56 @@ export default function GroupChatPage() {
   useEffect(() => {
     async function loadGroupChat() {
       if (!groupId) return
+
+      // 0. Instant local cache hydration so group chat opens immediately without blocking spinner
+      if (typeof window !== 'undefined') {
+        try {
+          const cachedMsgs = localStorage.getItem(`faithsync_grp_msgs_${groupId}`)
+          if (cachedMsgs) {
+            const parsed = JSON.parse(cachedMsgs)
+            if (Array.isArray(parsed)) {
+              setMessages(parsed)
+              setLoading(false)
+            }
+          }
+        } catch {}
+      }
+
       try {
         const supabase = createClient()
         const {
-          data: { user },
-        } = await supabase.auth.getUser()
+          data: { session },
+        } = await supabase.auth.getSession()
+        const user = session?.user || null
         setCurrentUser(user)
 
-        // 1. Fetch real Group details
-        const { data: grp } = await (supabase
-          .from('groups') as any)
-          .select('id, name, created_by')
-          .eq('id', groupId)
-          .maybeSingle()
+        // Fetch profile avatar, group details, membership role, member count & messages IN PARALLEL
+        const [selfRes, grpRes, myMemberRes, countRes, realMsgs] = await Promise.all([
+          user
+            ? (supabase.from('profiles') as any).select('avatar_url').eq('id', user.id).maybeSingle()
+            : Promise.resolve({ data: null }),
+          (supabase.from('groups') as any)
+            .select('id, name, created_by')
+            .eq('id', groupId)
+            .maybeSingle(),
+          user
+            ? (supabase.from('group_members') as any)
+                .select('role')
+                .eq('group_id', groupId)
+                .eq('user_id', user.id)
+                .maybeSingle()
+            : Promise.resolve({ data: null }),
+          (supabase.from('group_members') as any)
+            .select('*', { count: 'exact', head: true })
+            .eq('group_id', groupId),
+          fetchGroupMessages(groupId),
+        ])
 
+        if (user) {
+          setMyAvatar(selfRes?.data?.avatar_url || user.user_metadata?.avatar_url || null)
+        }
+
+        const grp = grpRes?.data
         if (grp) {
           setGroupName(grp.name)
           if (user && grp.created_by === user.id) {
@@ -287,33 +343,19 @@ export default function GroupChatPage() {
           }
         }
 
-        // 2. Fetch membership role
-        if (user) {
-          const { data: myMember } = await (supabase
-            .from('group_members') as any)
-            .select('role')
-            .eq('group_id', groupId)
-            .eq('user_id', user.id)
-            .maybeSingle()
-
-          if (myMember?.role === 'owner' || myMember?.role === 'admin') {
-            setIsHostUser(true)
-          }
+        if (myMemberRes?.data?.role === 'owner' || myMemberRes?.data?.role === 'admin') {
+          setIsHostUser(true)
         }
 
-        // 3. Fetch real member count
-        const { count } = await (supabase
-          .from('group_members') as any)
-          .select('*', { count: 'exact', head: true })
-          .eq('group_id', groupId)
+        if (countRes?.count !== null && countRes?.count !== undefined) {
+          setMemberCount(countRes.count || 1)
+        }
 
-        if (count !== null) setMemberCount(count || 1)
+        if (Array.isArray(realMsgs)) {
+          setMessages((prev) => mergeGroupServerMessages(prev, realMsgs as any))
+        }
 
-        // 3. Fetch real messages
-        const realMsgs = await fetchGroupMessages(groupId)
-        setMessages(realMsgs as any)
-
-        // 4. Restore group-specific notification preferences from localStorage
+        // Restore group-specific notification preferences from localStorage
         try {
           const saved = localStorage.getItem(`faithsync_grp_notif_${groupId}`)
           if (saved) {
@@ -496,6 +538,7 @@ export default function GroupChatPage() {
           id: key === currentUser.id ? 'me' : key,
           name: pName,
           initial: (meta?.initial || pName.charAt(0) || 'M').toUpperCase(),
+          avatarUrl: meta?.avatarUrl || null,
           isHost: Boolean(meta?.isHost),
           isSpeaking: false,
           isMuted: false,
@@ -521,6 +564,7 @@ export default function GroupChatPage() {
             userId: currentUser.id,
             name: myName,
             initial: myName.charAt(0).toUpperCase(),
+            avatarUrl: myAvatar || currentUser.user_metadata?.avatar_url || null,
             isHost: isHostUser,
             joinedAt: new Date().toISOString(),
           })
@@ -531,7 +575,7 @@ export default function GroupChatPage() {
       presenceChannel.untrack()
       supabase.removeChannel(presenceChannel)
     }
-  }, [isLiveOverlayOpen, currentUser, groupId, isHostUser])
+  }, [isLiveOverlayOpen, currentUser, groupId, isHostUser, myAvatar])
 
   // Send Chat Message (Optimistic UI with Rollback)
   const handleSendMessage = async (e: React.FormEvent) => {
@@ -760,6 +804,7 @@ export default function GroupChatPage() {
     const elapsedSeconds = Math.max(0, Math.floor((Date.now() - targetStartTime) / 1000))
 
     setActiveLiveMessageId(msg.id)
+    setActiveLiveHostId(msg.sender_id || null)
     setLiveDiscipline(discipline)
     setLiveTargetMins(duration)
     setLiveFocusText(focus)
@@ -767,6 +812,7 @@ export default function GroupChatPage() {
     setLiveStartedAtMs(targetStartTime)
     setLiveDurationSecs(elapsedSeconds)
     setHasReachedLiveTarget(false)
+    setIsLiveMinimized(false)
     setIsLiveOverlayOpen(true)
     playChime()
 
@@ -901,8 +947,10 @@ export default function GroupChatPage() {
       setLiveFocusText(metaObj.focusText)
       setLiveTimelineSegments(metaObj.timelineSegments)
       setLiveStartedAtMs(startMs)
+      setActiveLiveHostId(currentUser?.id || null)
       setLiveDurationSecs(0)
       setHasReachedLiveTarget(false)
+      setIsLiveMinimized(false)
       setIsLiveOverlayOpen(true)
       playChime()
     }
@@ -919,7 +967,7 @@ export default function GroupChatPage() {
       const sent = await sendGroupMessage(groupId, contentText, 'clockin_invite', metaObj)
       if (sent) {
         savedInviteId = sent.id
-        setMessages((prev) => prev.map((m) => (m.id === tempId ? (sent as any) : m)))
+        setMessages((prev) => replaceGroupOptimisticMessage(prev, tempId, sent as any))
         if (!isScheduleEnabled) setActiveLiveMessageId(sent.id)
       }
 
@@ -950,6 +998,7 @@ export default function GroupChatPage() {
             focusText: metaObj.focusText || 'Hebrews 11 - Faith & Endurance',
             startedAt: metaObj.startedAt,
             isGroup: true,
+            notifyPartners: false,
           }),
         })
       } catch (err) {
@@ -990,13 +1039,33 @@ export default function GroupChatPage() {
     }, 3500)
   }
 
-  // End Live Session: Host ends for all & stamps endedAt; Member saves own progress without closing room
+  // End Live Session: Host / Session Starter (or last person leaving) ends for all & stamps endedAt;
+  // other members leave cleanly without closing the room for everyone else.
   const handleEndLiveSession = async () => {
     setIsLiveOverlayOpen(false)
-    const endForAll = isHostUser
+    setIsLiveMinimized(false)
+    setIsLiveAudioMenuOpen(false)
+
+    const targetMessageId = activeLiveMessageId || latestLiveSession?.id || null
+    const otherMembersPresent = participants.filter((p) => p.id !== 'me').length
+    const isSessionStarter =
+      Boolean(currentUser?.id) &&
+      (activeLiveHostId === currentUser?.id || latestLiveSession?.sender_id === currentUser?.id)
+    const endForAll = isHostUser || isSessionStarter || otherMembersPresent === 0
+    const nowISO = new Date().toISOString()
 
     if (endForAll) {
       setIsGroupLive(false)
+      // Optimistically stamp endedAt locally so banner & invite card immediately show COMPLETED
+      if (targetMessageId) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === targetMessageId
+              ? { ...m, meta: { ...(m.meta || {}), endedAt: nowISO } }
+              : m
+          )
+        )
+      }
       if (currentUser) {
         broadcastGroupLiveState(groupId, currentUser.id, 'end')
       }
@@ -1009,7 +1078,7 @@ export default function GroupChatPage() {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
       if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
 
-      await fetch('/api/session/live', {
+      const res = await fetch('/api/session/live', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1017,7 +1086,7 @@ export default function GroupChatPage() {
           liveRoomId: `group-${groupId}`,
           groupId,
           isGroup: true,
-          messageId: activeLiveMessageId,
+          messageId: targetMessageId,
           discipline: liveDiscipline,
           startedAt: liveStartedAtMs ? new Date(liveStartedAtMs).toISOString() : undefined,
           elapsedSeconds: liveDurationSecs,
@@ -1026,11 +1095,20 @@ export default function GroupChatPage() {
           endForAll,
         }),
       })
+
+      // Direct fallback to stamp meta.endedAt if API didn't update it
+      if (endForAll && targetMessageId && !res.ok) {
+        const targetMsg = messages.find((m) => m.id === targetMessageId)
+        await (supabase.from('group_messages') as any)
+          .update({ meta: { ...(targetMsg?.meta || {}), endedAt: nowISO } })
+          .eq('id', targetMessageId)
+      }
     } catch (err) {
       console.error('Failed to log group session via API:', err)
     }
 
     setActiveLiveMessageId(null)
+    setActiveLiveHostId(null)
     setLiveStartedAtMs(null)
 
     const refreshed = await fetchGroupMessages(groupId)
@@ -1209,8 +1287,8 @@ export default function GroupChatPage() {
         </div>
       </div>
 
-      {/* 1.5 Pinned Live Group Cohort Banner */}
-      {latestLiveSession && (
+      {/* 1.5 Pinned Live Group Cohort Banner (also restores minimized live cohort room) */}
+      {(latestLiveSession || isLiveOverlayOpen) && (
         <div className="px-4 py-3 bg-gradient-to-r from-amber-500/15 via-[#FBBF24]/20 to-amber-500/15 dark:from-amber-950/40 dark:via-amber-900/40 dark:to-amber-950/40 border-b border-[#FBBF24]/40 flex items-center justify-between shrink-0 animate-in fade-in z-10">
           <div className="flex items-center gap-2.5 truncate flex-1 min-w-0">
             <span className="relative flex h-3 w-3 shrink-0">
@@ -1219,14 +1297,16 @@ export default function GroupChatPage() {
             </span>
             <div className="truncate">
               <p className="text-xs font-black text-text-primary truncate flex items-center gap-1.5">
-                <span>Live Cohort Active</span>
-                <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 capitalize bg-amber-200/60 dark:bg-amber-900/60 px-1.5 py-0.5 rounded">
-                  {latestLiveSession.meta?.discipline || 'study'} ({latestLiveSession.meta?.durationMins || 30}m)
+                <span>{isLiveOverlayOpen ? 'Cohort Running' : 'Live Cohort Active'}</span>
+                <span className="text-[10px] font-bold font-mono-tabular text-amber-700 dark:text-amber-300 capitalize bg-amber-200/60 dark:bg-amber-900/60 px-1.5 py-0.5 rounded">
+                  {isLiveOverlayOpen
+                    ? `${liveFormatted} left`
+                    : `${latestLiveSession?.meta?.discipline || 'study'} (${latestLiveSession?.meta?.durationMins || 30}m)`}
                 </span>
               </p>
-              {latestLiveSession.meta?.focusText && (
+              {(latestLiveSession?.meta?.focusText || liveFocusText) && (
                 <p className="text-[10px] text-text-secondary truncate italic">
-                  &ldquo;{latestLiveSession.meta.focusText}&rdquo;
+                  &ldquo;{latestLiveSession?.meta?.focusText || liveFocusText}&rdquo;
                 </p>
               )}
             </div>
@@ -1234,11 +1314,17 @@ export default function GroupChatPage() {
 
           <button
             type="button"
-            onClick={() => handleJoinGroupSession(latestLiveSession)}
+            onClick={() => {
+              if (isLiveOverlayOpen) {
+                setIsLiveMinimized(false)
+              } else if (latestLiveSession) {
+                handleJoinGroupSession(latestLiveSession)
+              }
+            }}
             className="px-4 py-1.5 rounded-full bg-[#FBBF24] hover:bg-[#f5b318] text-[#1A1610] font-black text-xs shadow-sm flex items-center gap-1.5 shrink-0 active:scale-95 transition-all cursor-pointer"
           >
             <Play size={13} weight="fill" />
-            <span>{isLiveOverlayOpen ? 'View Cohort' : 'Join Cohort'}</span>
+            <span>{isLiveOverlayOpen ? 'Return to Cohort' : 'Join Cohort'}</span>
           </button>
         </div>
       )}
@@ -2173,9 +2259,9 @@ export default function GroupChatPage() {
       />
 
       {/* ========================================================================= */}
-      {/* 5. THE LIVE GROUP CLOCK-IN OVERLAY (PARTICIPANT GRID & WEBRTC VOICE)       */}
+      {/* 5. THE LIVE GROUP CLOCK-IN OVERLAY (ULTRA-MINIMAL SANCTUARY LAYOUT)        */}
       {/* ========================================================================= */}
-      {isLiveOverlayOpen && (() => {
+      {isLiveOverlayOpen && !isLiveMinimized && (() => {
         // Active timeline segment computation
         let accumulatedSecs = 0
         let activeSegIndex = 0
@@ -2198,132 +2284,182 @@ export default function GroupChatPage() {
           }
         }
 
+        const otherParticipants = participants.filter((p) => p.id !== 'me')
+        const totalPresent = Math.max(1, otherParticipants.length + 1)
+
         return (
           <div className="fixed inset-0 z-50 bg-[#0E0E0E] text-white p-5 sm:p-6 flex flex-col justify-between animate-in slide-in-from-bottom duration-300">
-            {/* Top Bar: Live Status & Audio Controls */}
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 text-xs font-black flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                  <span>LIVE COHORT</span>
-                </span>
+            {/* Ultra-Clean Top Bar: Minimize | Status Pill | Audio Settings Icon */}
+            <div className="flex items-center justify-between gap-2 relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsLiveAudioMenuOpen(false)
+                  setIsLiveMinimized(true)
+                }}
+                className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/15 text-white/85 text-xs font-bold flex items-center gap-1 transition-all cursor-pointer"
+                title="Minimize back to group chat (keeps session running)"
+              >
+                <CaretLeft size={15} weight="bold" />
+                <span>Chat</span>
+              </button>
 
-                {/* Ambient Sound Mute/Unmute Toggle Button */}
+              <span className="px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+                <span>Live Cohort</span>
+              </span>
+
+              {/* Compact Audio Controls Menu (Ambiance + Speaker tucked cleanly inside) */}
+              <div className="relative">
                 <button
                   type="button"
-                  onClick={() => {
-                    const nextMuted = ambientSound.toggleMute()
-                    setIsAmbientMuted(nextMuted)
-                  }}
-                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                    !isAmbientMuted
-                      ? 'bg-[#FBBF24]/20 border-[#FBBF24]/40 dark:border-amber-500/30 text-[#FBBF24]'
-                      : 'bg-card/10 border-white/20 text-white/50 hover:text-white'
+                  onClick={() => setIsLiveAudioMenuOpen((v) => !v)}
+                  className={`p-2 rounded-full border transition-all cursor-pointer ${
+                    isLiveAudioMenuOpen || !isAmbientMuted || isSpeakerMuted
+                      ? 'bg-[#FBBF24]/20 border-[#FBBF24]/45 text-[#FBBF24]'
+                      : 'bg-white/10 border-white/15 text-white/80 hover:text-white'
                   }`}
-                  title={!isAmbientMuted ? 'Mute Ambient Sound' : 'Enable Ambient Sound'}
+                  title="Audio & Ambiance Settings"
                 >
-                  {!isAmbientMuted ? <SpeakerHigh size={15} weight="bold" /> : <SpeakerSlash size={15} />}
-                  <span className="hidden sm:inline">{!isAmbientMuted ? 'Ambiance' : 'Ambiance Off'}</span>
+                  <Sliders size={17} weight="bold" />
                 </button>
 
-                {/* Voice Chat Speaker Output Mute/Unmute */}
-                <button
-                  type="button"
-                  onClick={() => toggleSpeaker()}
-                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                    !isSpeakerMuted
-                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
-                      : 'bg-card/10 border-white/20 text-white/50 hover:text-white'
-                  }`}
-                  title={!isSpeakerMuted ? 'Mute Incoming Voice' : 'Unmute Voice'}
-                >
-                  {!isSpeakerMuted ? <SpeakerHigh size={15} weight="fill" /> : <SpeakerSlash size={15} />}
-                  <span className="hidden sm:inline">{!isSpeakerMuted ? 'Voice: On' : 'Voice: Muted'}</span>
-                </button>
+                {isLiveAudioMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-40"
+                      onClick={() => setIsLiveAudioMenuOpen(false)}
+                    />
+                    <div className="absolute right-0 top-11 z-50 w-52 rounded-2xl bg-[#1A1815] border border-white/15 shadow-2xl p-2 space-y-1 animate-in zoom-in-95">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextMuted = ambientSound.toggleMute()
+                          setIsAmbientMuted(nextMuted)
+                        }}
+                        className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 flex items-center justify-between text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2">
+                          {!isAmbientMuted ? (
+                            <SpeakerHigh size={15} weight="fill" className="text-[#FBBF24]" />
+                          ) : (
+                            <SpeakerSlash size={15} className="text-white/50" />
+                          )}
+                          <span>Ambiance</span>
+                        </span>
+                        <span className={`text-[10px] font-black uppercase ${!isAmbientMuted ? 'text-[#FBBF24]' : 'text-white/40'}`}>
+                          {!isAmbientMuted ? 'On' : 'Off'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => toggleSpeaker()}
+                        className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 flex items-center justify-between text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2">
+                          {!isSpeakerMuted ? (
+                            <SpeakerHigh size={15} weight="fill" className="text-emerald-400" />
+                          ) : (
+                            <SpeakerSlash size={15} className="text-rose-400" />
+                          )}
+                          <span>Voice Speaker</span>
+                        </span>
+                        <span className={`text-[10px] font-black uppercase ${!isSpeakerMuted ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {!isSpeakerMuted ? 'On' : 'Muted'}
+                        </span>
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
+            </div>
 
-              {/* Present Avatars & Exit */}
-              <div className="flex items-center gap-3">
-                <div className="flex items-center -space-x-2">
+            {/* Middle Sanctuary: Participant Avatars, Big Countdown Ring & Focus/Bible */}
+            <div className="flex flex-col items-center justify-center space-y-5 my-auto">
+              {/* Live Cohort Participant Avatars */}
+              <div className="flex flex-col items-center space-y-2">
+                <div className="flex items-center justify-center -space-x-2">
                   <div
-                    className={`w-9 h-9 rounded-full bg-[#FBBF24] text-text-primary font-black text-xs flex items-center justify-center border-2 border-[#0E0E0E] dark:border-white/20 shadow-md transition-all ${
+                    className={`w-12 h-12 rounded-full overflow-hidden bg-[#FBBF24] text-[#1A1610] font-black text-sm flex items-center justify-center border-2 border-[#0E0E0E] shadow-md transition-all ${
                       isSelfSpeaking
-                        ? 'ring-4 ring-emerald-400 ring-offset-2 ring-offset-black scale-110 shadow-[0_0_15px_rgba(52,211,153,0.7)]'
-                        : 'ring-2 ring-emerald-400'
+                        ? 'ring-4 ring-emerald-400 ring-offset-2 ring-offset-[#0E0E0E] scale-105 shadow-[0_0_18px_rgba(52,211,153,0.65)]'
+                        : 'ring-2 ring-white/25'
                     }`}
-                    title={isSelfSpeaking ? 'You (Praying / Speaking)' : 'You (Present)'}
+                    title={isSelfSpeaking ? 'You (Speaking)' : 'You (Present)'}
                   >
-                    Me
+                    {myAvatar ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={myAvatar}
+                        alt="You"
+                        className="w-full h-full object-cover"
+                        onError={() => setMyAvatar(null)}
+                      />
+                    ) : (
+                      'Me'
+                    )}
                   </div>
-                  {participants
-                    .filter((p) => p.id !== 'me')
-                    .slice(0, 4)
-                    .map((p) => {
-                      const isPeerSpeaking = Boolean(speakingPeers[p.id])
-                      return (
-                        <div
-                          key={p.id}
-                          className={`w-9 h-9 rounded-full bg-card text-text-primary font-black text-xs flex items-center justify-center border-2 border-[#0E0E0E] dark:border-white/20 shadow-md transition-all ${
-                            isPeerSpeaking
-                              ? 'ring-4 ring-emerald-400 ring-offset-2 ring-offset-black scale-110 shadow-[0_0_15px_rgba(52,211,153,0.7)]'
-                              : 'ring-2 ring-emerald-400'
-                          }`}
-                          title={isPeerSpeaking ? `${p.name} (Praying / Speaking)` : `${p.name} (Present)`}
-                        >
-                          {p.initial}
-                        </div>
-                      )
-                    })}
-                  {participants.length > 5 && (
-                    <div className="w-8 h-8 rounded-full bg-[#262626] text-white font-black text-[10px] flex items-center justify-center border-2 border-[#0E0E0E] dark:border-white/20">
-                      +{participants.length - 5}
+                  {otherParticipants.slice(0, 5).map((p) => {
+                    const isPeerSpeaking = Boolean(speakingPeers[p.id])
+                    return (
+                      <div
+                        key={p.id}
+                        className={`w-12 h-12 rounded-full overflow-hidden bg-white text-[#1A1610] font-black text-sm flex items-center justify-center border-2 border-[#0E0E0E] shadow-md transition-all ${
+                          isPeerSpeaking
+                            ? 'ring-4 ring-emerald-400 ring-offset-2 ring-offset-[#0E0E0E] scale-105 shadow-[0_0_18px_rgba(52,211,153,0.65)]'
+                            : 'ring-2 ring-emerald-400/80'
+                        }`}
+                        title={isPeerSpeaking ? `${p.name} (Speaking)` : `${p.name} (Present)`}
+                      >
+                        {p.avatarUrl ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src={p.avatarUrl} alt={p.name} className="w-full h-full object-cover" />
+                        ) : (
+                          p.initial
+                        )}
+                      </div>
+                    )
+                  })}
+                  {otherParticipants.length > 5 && (
+                    <div className="w-11 h-11 rounded-full bg-[#262626] text-white font-black text-xs flex items-center justify-center border-2 border-[#0E0E0E]">
+                      +{otherParticipants.length - 5}
                     </div>
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleEndLiveSession}
-                  className="py-1.5 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-1 shadow-md transition-all cursor-pointer"
-                >
-                  <Square size={14} weight="fill" />
-                  <span>{isHostUser ? 'End For All' : 'Finish & Save'}</span>
-                </button>
-              </div>
-            </div>
+                <p className="text-[11px] font-bold text-white/75 flex items-center gap-1.5">
+                  {isSelfSpeaking ? (
+                    <>
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                      <span className="text-emerald-300">You are speaking...</span>
+                    </>
+                  ) : Object.values(speakingPeers).some(Boolean) ? (
+                    <>
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                      <span className="text-emerald-300">Member is speaking...</span>
+                    </>
+                  ) : (
+                    <span className="text-emerald-300/90">
+                      {totalPresent} {totalPresent === 1 ? 'believer' : 'believers'} present
+                      {activePeers.length > 0 ? ' • Voice live' : ''}
+                    </span>
+                  )}
+                </p>
 
-            {/* iPhone / Browser Autoplay Unlock Pill */}
-            {audioBlocked && (
-              <div className="flex justify-center -my-1 animate-in fade-in">
-                <button
-                  type="button"
-                  onClick={() => unlockAudio()}
-                  className="px-4 py-1.5 rounded-full bg-[#FBBF24] text-[#1A1610] text-xs font-black flex items-center gap-1.5 shadow-lg active:scale-95 transition-all cursor-pointer"
-                >
-                  <SpeakerHigh size={15} weight="fill" />
-                  <span>Tap to Enable Live Voice Audio</span>
-                </button>
+                {/* iPhone / Browser Autoplay Unlock Pill (only when blocked) */}
+                {audioBlocked && (
+                  <button
+                    type="button"
+                    onClick={() => unlockAudio()}
+                    className="px-4 py-1.5 rounded-full bg-[#FBBF24] text-[#1A1610] text-xs font-black flex items-center gap-1.5 shadow-lg active:scale-95 transition-all cursor-pointer"
+                  >
+                    <SpeakerHigh size={15} weight="fill" />
+                    <span>Tap to Enable Live Voice Audio</span>
+                  </button>
+                )}
               </div>
-            )}
 
-            {/* Speaking / Voice Connected Status Banner */}
-            {(isSelfSpeaking || Object.values(speakingPeers).some(Boolean) || activePeers.length > 0) && (
-              <div className="flex justify-center -my-2 animate-in fade-in">
-                <span className="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold flex items-center gap-1.5 shadow-sm">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                  <span>
-                    {isSelfSpeaking
-                      ? 'You are speaking...'
-                      : Object.values(speakingPeers).some(Boolean)
-                      ? 'Member is speaking aloud...'
-                      : `Voice connected (${activePeers.length} peer${activePeers.length === 1 ? '' : 's'})`}
-                  </span>
-                </span>
-              </div>
-            )}
-
-            {/* Middle Section: Circular Stopwatch & Contextual Study / Prayer Phase Card */}
-            <div className="flex flex-col items-center justify-center space-y-4 my-auto">
               <div className="relative w-56 h-56 sm:w-64 sm:h-64 flex items-center justify-center">
                 <svg className="w-full h-full transform -rotate-90" viewBox="0 0 200 200">
                   <circle
@@ -2384,25 +2520,36 @@ export default function GroupChatPage() {
                 </div>
               )}
 
-              {/* Prayer Mode: Guided Timeline Phase Card or Plain Focus */}
+              {/* Prayer Mode: Guided Timeline Phase Card or Plain Focus + Pull-out Bible Button */}
               {liveDiscipline === 'prayer' && (
-                liveTimelineSegments.length > 0 && activeSeg ? (
-                  <div className="p-4 rounded-3xl bg-card/10 backdrop-blur-md border border-white/20 text-center max-w-sm w-full space-y-2 shadow-xl animate-in fade-in">
-                    <div className="flex items-center justify-between text-[11px] font-bold text-[#FBBF24] uppercase tracking-wider">
-                      <span>Phase {activeSegIndex + 1} of {liveTimelineSegments.length}</span>
-                      <span className="font-mono-tabular">
-                        {Math.floor(activeSegSecsLeft / 60)}:{(activeSegSecsLeft % 60).toString().padStart(2, '0')} left
-                      </span>
+                <div className="flex flex-col items-center space-y-2.5 max-w-sm w-full">
+                  {liveTimelineSegments.length > 0 && activeSeg ? (
+                    <div className="p-4 rounded-3xl bg-card/10 backdrop-blur-md border border-white/20 text-center max-w-sm w-full space-y-2 shadow-xl animate-in fade-in">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-[#FBBF24] uppercase tracking-wider">
+                        <span>Phase {activeSegIndex + 1} of {liveTimelineSegments.length}</span>
+                        <span className="font-mono-tabular">
+                          {Math.floor(activeSegSecsLeft / 60)}:{(activeSegSecsLeft % 60).toString().padStart(2, '0')} left
+                        </span>
+                      </div>
+                      <p className="text-sm font-bold text-white leading-snug">
+                        {activeSeg.type === 'scripture' ? `📖 ${activeSeg.reference}` : activeSeg.prompt}
+                      </p>
                     </div>
-                    <p className="text-sm font-bold text-white leading-snug">
-                      {activeSeg.type === 'scripture' ? `📖 ${activeSeg.reference}` : activeSeg.prompt}
-                    </p>
-                  </div>
-                ) : liveFocusText ? (
-                  <div className="p-3.5 rounded-2xl bg-card/10 backdrop-blur-md border border-white/20 text-xs italic text-slate-200 max-w-xs text-center shadow-lg">
-                    &ldquo;{liveFocusText}&rdquo;
-                  </div>
-                ) : null
+                  ) : liveFocusText ? (
+                    <div className="p-3.5 rounded-2xl bg-card/10 backdrop-blur-md border border-white/20 text-xs italic text-slate-200 max-w-xs text-center shadow-lg">
+                      &ldquo;{liveFocusText}&rdquo;
+                    </div>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    onClick={() => setIsBibleReaderOpen(true)}
+                    className="px-4 py-2 rounded-full bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-[#FBBF24] flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
+                  >
+                    <BookOpen size={15} weight="bold" />
+                    <span>Open Bible</span>
+                  </button>
+                </div>
               )}
             </div>
 
@@ -2486,7 +2633,10 @@ export default function GroupChatPage() {
               >
                 <Square size={14} weight="fill" />
                 <span>
-                  {isHostUser
+                  {isHostUser ||
+                  (Boolean(currentUser?.id) &&
+                    (activeLiveHostId === currentUser?.id ||
+                      latestLiveSession?.sender_id === currentUser?.id))
                     ? 'End For All'
                     : hasReachedLiveTarget
                     ? 'Finish & Leave'

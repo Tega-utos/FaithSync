@@ -5,20 +5,22 @@ import { fetchGroups, GroupItem } from '@/features/groups/services/groupService'
 
 export const GROUPS_CACHE_KEY = 'sync_groups_data'
 
+const EMPTY_GROUPS: GroupItem[] = []
+
 export function useGroupsData() {
   const { data, error, isLoading, isValidating, mutate } = useSWR<GroupItem[]>(
     GROUPS_CACHE_KEY,
-    () => fetchGroups(true),
+    () => fetchGroups(false),
     {
-      revalidateOnFocus: true,
+      revalidateOnFocus: false,
       revalidateOnReconnect: true,
-      dedupingInterval: 10_000,
+      dedupingInterval: 15_000,
       keepPreviousData: true,
     }
   )
 
   return {
-    groups: data || [],
+    groups: data ?? EMPTY_GROUPS,
     error,
     isLoading: isLoading && !data,
     isValidating,

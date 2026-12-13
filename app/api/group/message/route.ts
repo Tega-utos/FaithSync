@@ -1,5 +1,6 @@
 import { NextResponse, NextRequest } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { resolveSenderDisplayName } from '@/lib/buddies/chatServer'
 
 async function getAuthenticatedUser(req: NextRequest | Request, supabase: any) {
   const authHeader = req.headers.get('Authorization') || req.headers.get('authorization')
@@ -105,7 +106,7 @@ export async function POST(req: NextRequest) {
 
     if (msgError) throw msgError
 
-    const senderName = user.user_metadata?.full_name || user.user_metadata?.display_name || 'A Member'
+    const senderName = await resolveSenderDisplayName(supabase, user)
     const formatted = {
       id: newMsg.id,
       sender_id: newMsg.sender_id,
@@ -135,16 +136,29 @@ export async function POST(req: NextRequest) {
 
       if (recipientIds.length > 0) {
         const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
+        const isClockIn = messageType === 'clockin_invite'
+        const isScheduled = Boolean(meta?.isScheduled)
+        const discLabel = meta?.discipline === 'study' ? 'Scripture Study' : 'Prayer'
+        const mins = Number(meta?.durationMins) || 30
+
         await dispatchServerNotification({
           supabase,
           senderId: user.id,
           senderName,
           targetUserIds: recipientIds,
-          type: 'group_message',
-          title: `${senderName} in ${groupName}`,
-          message: content.trim().slice(0, 120),
-          url: `/group-chat/${groupId}`,
-          icon: 'chat_circle',
+          type: isClockIn ? 'group_clockin_started' : 'group_message',
+          title: isClockIn
+            ? isScheduled
+              ? `Group Clock-In Scheduled in ${groupName}`
+              : `${senderName} started a Group Clock-In!`
+            : `${senderName} in ${groupName}`,
+          message: isClockIn
+            ? isScheduled
+              ? `📅 ${senderName} scheduled ${mins}m of ${discLabel} in ${groupName}.`
+              : `🔥 Live ${mins}m ${discLabel} in ${groupName} — tap to join!`
+            : content.trim().slice(0, 120),
+          url: isClockIn && !isScheduled ? `/group-chat/${groupId}?joinLive=true` : `/group-chat/${groupId}`,
+          icon: isClockIn ? 'timer' : 'chat_circle',
         })
       }
     } catch (notifErr) {

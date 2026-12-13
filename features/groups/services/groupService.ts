@@ -44,15 +44,18 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
   }
 
   const supabase = createClient()
+  const {
+    data: { user },
+  } = await supabase.auth.getUser()
   const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
 
   try {
     const [groupsRes, membersRes, liveSessionsRes, liveMessagesRes, liveGroupMessagesRes, recentGroupMsgsRes] = await Promise.all([
       supabase
         .from('groups')
-        .select('id, name, category, church, code, guidelines, is_private, created_at')
+        .select('id, name, category, church, code, guidelines, is_private, created_by, created_at')
         .order('created_at', { ascending: false }),
-      supabase.from('group_members').select('group_id'),
+      supabase.from('group_members').select('group_id, user_id'),
       supabase
         .from('sessions')
         .select('id, group_id, type, started_at')
@@ -82,10 +85,14 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
     }
 
     const memberCounts = new Map<string, number>()
+    const myGroupIds = new Set<string>()
     if (membersRes.data) {
       membersRes.data.forEach((m: any) => {
         if (m.group_id) {
           memberCounts.set(m.group_id, (memberCounts.get(m.group_id) || 0) + 1)
+          if (user && m.user_id === user.id) {
+            myGroupIds.add(m.group_id)
+          }
         }
       })
     }
@@ -145,7 +152,10 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
       return msg.content || 'Fellowship update'
     }
 
-    const filtered = groupsRes.data.filter((g: any) => !g.is_private)
+    // Only return groups the current user actually belongs to (joining requires a Group Sync Code)
+    const filtered = groupsRes.data.filter(
+      (g: any) => myGroupIds.has(g.id) || (user && g.created_by === user.id)
+    )
     const result = filtered.map((g: any) => ({
       id: g.id,
       name: g.name,

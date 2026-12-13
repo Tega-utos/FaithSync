@@ -228,7 +228,14 @@ export default function BiblePage() {
   const handleStartDevotionWithVerse = () => {
     if (!selectedVerse) return
     const ref = `${selectedBook} ${selectedChapter}:${selectedVerse.verse}`
-    router.push(`/clock-in?discipline=study&focus=${encodeURIComponent(ref)}`)
+    const params = new URLSearchParams({
+      discipline: 'study',
+      focus: ref,
+      verseText: selectedVerse.text || '',
+      version: selectedVersion || 'web',
+      autoStart: 'true',
+    })
+    router.push(`/clock-in?${params.toString()}`)
   }
 
   const handleToggleHighlight = async () => {

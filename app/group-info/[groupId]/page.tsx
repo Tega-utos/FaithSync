@@ -21,7 +21,8 @@ import {
 } from '@phosphor-icons/react'
 import { createClient } from '@/lib/supabase/client'
 import { fetchGroupById } from '@/features/groups/services/groupService'
-import { shareOrCopyCode } from '@/lib/utils/syncCodes'
+import { shareOrCopyCode, normalizeCode } from '@/lib/utils/syncCodes'
+import { calculateUserStreak } from '@/lib/utils/streak'
 
 interface GroupMember {
   id: string
@@ -57,6 +58,9 @@ export default function GroupInfoPage() {
   const [isAdmin, setIsAdmin] = useState(false)
   const [isEditingRules, setIsEditingRules] = useState(false)
   const [tempRules, setTempRules] = useState('')
+  const [joinCodeInput, setJoinCodeInput] = useState('')
+  const [joinCodeError, setJoinCodeError] = useState<string | null>(null)
+  const [joiningWithCode, setJoiningWithCode] = useState(false)
 
   useEffect(() => {
     async function loadGroupData() {
@@ -66,84 +70,121 @@ export default function GroupInfoPage() {
         data: { user },
       } = await supabase.auth.getUser()
 
-      const { data: grpData } = await (supabase
-        .from('groups') as any)
-        .select(`
-          id,
-          name,
-          category,
-          church,
-          code,
-          invite_code,
-          guidelines,
-          is_private,
-          created_by,
-          group_members (count)
-        `)
+      // 1. Fetch group details safely using select('*') so schema differences never null out the query
+      const { data: grpData } = await (supabase.from('groups') as any)
+        .select('*')
         .eq('id', groupId)
         .maybeSingle()
 
       const isCreator = Boolean(user && grpData?.created_by === user.id)
+      const resolvedInviteCode =
+        grpData?.invite_code ||
+        grpData?.code ||
+        `SYNC-${String(grpData?.id || groupId).slice(0, 6).toUpperCase()}`
 
       if (grpData) {
-        setGroup({
+        setGroup((prev) => ({
+          ...prev,
           id: grpData.id,
-          name: grpData.name,
-          category: grpData.category,
+          name: grpData.name || prev.name,
+          category: grpData.category || prev.category,
           church: grpData.church || 'Local Assembly',
           rules: grpData.guidelines || 'Keep conversations uplifting. Clock in together regularly.',
-          memberCount: grpData.group_members?.[0]?.count || 1,
-          inviteCode: grpData.invite_code || grpData.code || `SYNC-${grpData.id.slice(0, 6).toUpperCase()}`,
-          isPrivate: grpData.is_private || false,
-        })
+          inviteCode: resolvedInviteCode,
+          isPrivate: Boolean(grpData.is_private),
+        }))
       }
 
-      // Fetch Real Members
+      // 2. Fetch ALL real members cleanly (without brittle FK join names) + their profiles & real streaks
       try {
-        const { data: memberRows } = await (supabase
-          .from('group_members') as any)
-          .select(`
-            id,
-            role,
-            user_id,
-            user_profile:profiles!group_members_user_id_fkey(id, display_name, avatar_url)
-          `)
+        const { data: rawMemberRows, error: memErr } = await (supabase.from('group_members') as any)
+          .select('id, role, user_id')
           .eq('group_id', groupId)
 
-        if (memberRows && memberRows.length > 0) {
-          const loadedMembers: GroupMember[] = memberRows.map((m: any) => {
-            const pName = m.user_profile?.display_name || 'Believer'
+        if (memErr) {
+          console.error('Error fetching group_members:', memErr)
+        }
+
+        // Deduplicate by user_id and include creator if missing from group_members
+        const uniqueRowsMap = new Map<string, { user_id: string; role: string }>()
+        for (const row of rawMemberRows || []) {
+          if (row?.user_id && !uniqueRowsMap.has(row.user_id)) {
+            uniqueRowsMap.set(row.user_id, { user_id: row.user_id, role: row.role || 'member' })
+          }
+        }
+        if (grpData?.created_by && !uniqueRowsMap.has(grpData.created_by)) {
+          uniqueRowsMap.set(grpData.created_by, { user_id: grpData.created_by, role: 'owner' })
+        }
+
+        const uniqueRows = Array.from(uniqueRowsMap.values())
+        const memberUserIds = uniqueRows.map((r) => r.user_id)
+
+        if (memberUserIds.length > 0) {
+          const { data: profileRows } = await (supabase.from('profiles') as any)
+            .select('id, display_name, username, avatar_url')
+            .in('id', memberUserIds)
+
+          const profileMap = new Map<string, any>()
+          for (const p of profileRows || []) {
+            if (p?.id) profileMap.set(p.id, p)
+          }
+
+          const streakPairs = await Promise.all(
+            memberUserIds.map(async (uid) => {
+              try {
+                const s = await calculateUserStreak(uid, supabase)
+                return [uid, s] as const
+              } catch {
+                return [uid, 0] as const
+              }
+            })
+          )
+          const streakMap = new Map<string, number>(streakPairs)
+
+          const loadedMembers: GroupMember[] = uniqueRows.map((m) => {
+            const prof = profileMap.get(m.user_id)
+            const pName =
+              prof?.display_name?.trim() ||
+              prof?.username?.trim() ||
+              (user && m.user_id === user.id
+                ? user.user_metadata?.full_name || user.user_metadata?.display_name || 'You'
+                : 'Believer')
             const isThisUserCreator = grpData?.created_by === m.user_id
             return {
               id: m.user_id,
               name: pName,
               initial: pName.charAt(0).toUpperCase(),
               role: isThisUserCreator || m.role === 'owner' || m.role === 'admin' ? 'admin' : 'member',
-              avatarUrl: m.user_profile?.avatar_url || null,
-              streakDays: 0,
+              avatarUrl: prof?.avatar_url || null,
+              streakDays: streakMap.get(m.user_id) || 0,
             }
           })
+
+          // Sort admins first, then alphabetically
+          loadedMembers.sort((a, b) => {
+            if (a.role !== b.role) return a.role === 'admin' ? -1 : 1
+            return a.name.localeCompare(b.name)
+          })
+
           setMembers(loadedMembers)
+          setGroup((prev) => ({
+            ...prev,
+            memberCount: loadedMembers.length,
+          }))
 
           if (user) {
-            const myMembership = memberRows.find((m: any) => m.user_id === user.id)
+            const myMembership = uniqueRows.find((m) => m.user_id === user.id)
             if (myMembership || isCreator) {
               setIsMember(true)
               setIsAdmin(isCreator || myMembership?.role === 'owner' || myMembership?.role === 'admin')
+            } else {
+              setIsMember(false)
+              setIsAdmin(false)
             }
           }
-        } else if (user) {
-          setMembers([
-            {
-              id: user.id,
-              name: user.user_metadata?.full_name || 'Me',
-              initial: (user.user_metadata?.full_name || 'M').charAt(0).toUpperCase(),
-              role: 'admin',
-              streakDays: 0,
-            },
-          ])
-          setIsMember(true)
-          setIsAdmin(true)
+        } else {
+          setMembers([])
+          setGroup((prev) => ({ ...prev, memberCount: 0 }))
         }
       } catch (err) {
         console.error('Error loading real group members:', err)
@@ -153,11 +194,16 @@ export default function GroupInfoPage() {
   }, [groupId])
 
   const handleCopy = async () => {
-    await shareOrCopyCode({
-      code: group.inviteCode,
-      title: `Join ${group.name} on FaithSync`,
-      text: `Join our group ${group.name} on FaithSync using invite code: ${group.inviteCode}`,
-    })
+    if (!group.inviteCode) return
+    try {
+      await navigator.clipboard.writeText(group.inviteCode)
+    } catch {
+      await shareOrCopyCode({
+        code: group.inviteCode,
+        title: `Join ${group.name} on FaithSync`,
+        text: `Join our group ${group.name} on FaithSync using Sync Code: ${group.inviteCode}`,
+      })
+    }
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
   }
@@ -170,21 +216,42 @@ export default function GroupInfoPage() {
     })
   }
 
-  const handleJoinGroup = async () => {
-    const supabase = createClient()
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
+  const handleJoinGroup = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault()
+    setJoinCodeError(null)
 
-    if (user) {
-      await (supabase.from('group_members') as any).upsert({
-        group_id: groupId,
-        user_id: user.id,
-        role: 'member',
-      })
+    const entered = normalizeCode(joinCodeInput)
+    const expected = normalizeCode(group.inviteCode)
+    const enteredCore = entered.replace(/^(SYNC|GRP)[-_]?/, '')
+    const expectedCore = expected.replace(/^(SYNC|GRP)[-_]?/, '')
+
+    if (!entered || (entered !== expected && enteredCore !== expectedCore)) {
+      setJoinCodeError('Invalid Group Sync Code. Ask a group member for the code to join.')
+      return
     }
-    setIsMember(true)
-    router.push(`/group-chat/${groupId}`)
+
+    setJoiningWithCode(true)
+    try {
+      const supabase = createClient()
+      const {
+        data: { user },
+      } = await supabase.auth.getUser()
+
+      if (user) {
+        await (supabase.from('group_members') as any).upsert(
+          {
+            group_id: groupId,
+            user_id: user.id,
+            role: 'member',
+          },
+          { onConflict: 'group_id,user_id' }
+        )
+      }
+      setIsMember(true)
+      router.push(`/group-chat/${groupId}`)
+    } finally {
+      setJoiningWithCode(false)
+    }
   }
 
   const handleSaveRules = async () => {
@@ -274,9 +341,29 @@ export default function GroupInfoPage() {
           </div>
         </div>
 
-        <div className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-surface border border-border text-[11px] font-bold text-text-primary">
-          <Users size={13} className="text-[#FBBF24]" />
-          <span>{group.memberCount} members active</span>
+        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface border border-border text-[11px] font-bold text-text-primary">
+            <Users size={13} className="text-[#FBBF24]" />
+            <span>
+              {group.memberCount} {group.memberCount === 1 ? 'member' : 'members'}
+            </span>
+          </div>
+
+          {isMember && group.inviteCode && (
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FDF9F1] dark:bg-amber-950/35 border border-[#FBBF24]/50 text-[11px] font-mono font-black text-[#D97706] dark:text-[#FBBF24] hover:bg-amber-500/20 active:scale-95 transition-all cursor-pointer"
+              title="Tap to copy Group Sync Code"
+            >
+              <span>{copied ? 'Copied ✓' : group.inviteCode}</span>
+              {copied ? (
+                <Check size={13} weight="bold" className="text-emerald-500" />
+              ) : (
+                <Copy size={13} weight="bold" />
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -417,14 +504,32 @@ export default function GroupInfoPage() {
             )}
           </div>
         ) : (
-          <button
-            type="button"
-            onClick={handleJoinGroup}
-            className="w-full py-4 px-6 rounded-2xl bg-[#FBBF24] text-text-primary font-black text-sm shadow-lg hover:bg-[#F59E0B] active:scale-95 transition-all flex items-center justify-center gap-2"
-          >
-            <UserPlus size={18} weight="bold" />
-            <span>Join Group</span>
-          </button>
+          <form onSubmit={handleJoinGroup} className="w-full space-y-2">
+            {joinCodeError && (
+              <p className="text-[11px] font-bold text-rose-500 text-center">{joinCodeError}</p>
+            )}
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={joinCodeInput}
+                onChange={(e) => {
+                  setJoinCodeInput(e.target.value.toUpperCase())
+                  setJoinCodeError(null)
+                }}
+                placeholder="Enter Group Sync Code (e.g. SYNC-XXXXXX)"
+                className="flex-1 px-3.5 py-3 rounded-2xl bg-surface border border-border text-xs font-mono font-bold text-text-primary placeholder:font-sans placeholder:font-normal focus:outline-none focus:border-[#FBBF24]"
+                required
+              />
+              <button
+                type="submit"
+                disabled={joiningWithCode}
+                className="py-3 px-4 rounded-2xl bg-[#FBBF24] hover:bg-[#F59E0B] text-[#1A1610] font-black text-xs shadow-md active:scale-95 transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
+              >
+                <UserPlus size={16} weight="bold" />
+                <span>{joiningWithCode ? 'Joining...' : 'Join'}</span>
+              </button>
+            </div>
+          </form>
         )}
       </div>
 

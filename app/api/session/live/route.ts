@@ -380,11 +380,10 @@ export async function POST(req: NextRequest) {
       let loggedSession: any = null
       let updatedStreak = 0
 
-      if (!isGroup && actualDurationSeconds >= 30) {
+      if (!isGroup && actualDurationSeconds >= 5) {
         const { data: inserted, error: logErr } = await (supabase.from('sessions') as any)
           .insert({
             user_id: user.id,
-            group_id: null,
             type: inviteDiscipline,
             duration_seconds: actualDurationSeconds,
             target_duration_seconds: targetDurationSeconds,
@@ -403,10 +402,31 @@ export async function POST(req: NextRequest) {
         }
 
         try {
+          const creditedMins = Math.max(1, Math.round(actualDurationSeconds / 60))
+          const { data: currentStats } = await (supabase.from('user_stats') as any)
+            .select('total_devotion_mins, prayer_mins_today, study_mins_today, total_sessions')
+            .eq('user_id', user.id)
+            .maybeSingle()
+
           updatedStreak = await calculateUserStreak(user.id, supabase)
+
+          const statsUpdate: any = {
+            current_streak: updatedStreak,
+            updated_at: nowISO,
+          }
+          if (currentStats) {
+            statsUpdate.total_devotion_mins = (currentStats.total_devotion_mins || 0) + creditedMins
+            statsUpdate.total_sessions = (currentStats.total_sessions || 0) + 1
+            if (inviteDiscipline === 'prayer') {
+              statsUpdate.prayer_mins_today = (currentStats.prayer_mins_today || 0) + creditedMins
+            } else {
+              statsUpdate.study_mins_today = (currentStats.study_mins_today || 0) + creditedMins
+            }
+          }
+
           await Promise.allSettled([
             (supabase.from('user_stats') as any)
-              .update({ current_streak: updatedStreak, updated_at: nowISO })
+              .update(statsUpdate)
               .eq('user_id', user.id),
             (supabase.from('profiles') as any)
               .update({ streak_count: updatedStreak })
@@ -421,7 +441,7 @@ export async function POST(req: NextRequest) {
       const displayMins = Math.max(1, Math.round(actualDurationSeconds / 60))
       const disciplineLabel = inviteDiscipline === 'prayer' ? 'Prayer' : 'Scripture Study'
 
-      if (shouldEndForAll && actualDurationSeconds >= 30) {
+      if (shouldEndForAll && actualDurationSeconds >= 5) {
         if (isGroup && groupId) {
           try {
             await (supabase.from('group_messages') as any).insert({
@@ -461,7 +481,7 @@ export async function POST(req: NextRequest) {
       }
 
       // Dispatch completion notifications when ending for all
-      if (shouldEndForAll && actualDurationSeconds >= 30) {
+      if (shouldEndForAll && actualDurationSeconds >= 5) {
         try {
           const senderName = await resolveSenderDisplayName(supabase, user)
           const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')

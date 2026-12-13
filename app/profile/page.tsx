@@ -36,6 +36,7 @@ import {
   PaintBrush,
   ShieldCheck,
   ChatCircle,
+  Clock,
 } from '@phosphor-icons/react'
 import { createClient } from '@/lib/supabase/client'
 import { shareOrCopyCode } from '@/lib/utils/syncCodes'
@@ -170,6 +171,12 @@ export default function ProfilePage() {
   const [publicStreak, setPublicStreak] = useState(true)
   const [publicMilestones, setPublicMilestones] = useState(true)
   const [userEmail, setUserEmail] = useState<string | null>(null)
+  const [hasEmailPassword, setHasEmailPassword] = useState(true)
+  const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false)
+  const [newAccountPassword, setNewAccountPassword] = useState('')
+  const [confirmAccountPassword, setConfirmAccountPassword] = useState('')
+  const [savingPassword, setSavingPassword] = useState(false)
+  const [passwordError, setPasswordError] = useState<string | null>(null)
 
   useEffect(() => {
     async function loadProfile() {
@@ -185,6 +192,10 @@ export default function ProfilePage() {
         }
 
         setUserEmail(user.email || null)
+        const providers: string[] = Array.isArray(user.app_metadata?.providers)
+          ? user.app_metadata.providers
+          : user.identities?.map((i: any) => i.provider) || []
+        setHasEmailPassword(providers.includes('email'))
 
         // 1. Fetch Profile
         const { data: profile } = await supabase
@@ -857,6 +868,41 @@ export default function ProfilePage() {
     }
   }
 
+  // Set or Update Account Password (enables Email + Password login for Google-registered accounts too)
+  const handleSaveAccountPassword = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setPasswordError(null)
+
+    if (newAccountPassword.length < 6) {
+      setPasswordError('Password must be at least 6 characters.')
+      return
+    }
+    if (newAccountPassword !== confirmAccountPassword) {
+      setPasswordError('Passwords do not match.')
+      return
+    }
+
+    setSavingPassword(true)
+    try {
+      const supabase = createClient()
+      const { error } = await supabase.auth.updateUser({
+        password: newAccountPassword,
+      })
+      if (error) throw error
+
+      setHasEmailPassword(true)
+      setNewAccountPassword('')
+      setConfirmAccountPassword('')
+      setIsPasswordModalOpen(false)
+      setToastMessage('Password saved! You can now log in with Email & Password too ✓')
+      setTimeout(() => setToastMessage(null), 4000)
+    } catch (err: any) {
+      setPasswordError(err?.message || 'Failed to update password. Please try again.')
+    } finally {
+      setSavingPassword(false)
+    }
+  }
+
   // Robust Sign Out Handler
   const handleSignOut = async () => {
     if (isSigningOut) return
@@ -1489,6 +1535,36 @@ export default function ProfilePage() {
         </div>
 
         <div
+          onClick={() => {
+            setPasswordError(null)
+            setNewAccountPassword('')
+            setConfirmAccountPassword('')
+            setIsPasswordModalOpen(true)
+          }}
+          className="p-4 flex items-center justify-between cursor-pointer hover:bg-surface transition-colors"
+        >
+          <div className="flex items-center gap-3">
+            <Lock size={16} className="text-text-secondary" />
+            <div>
+              <span className="text-xs font-bold text-text-primary block">Email & Password Login</span>
+              <span className="text-[10px] text-text-secondary">
+                {hasEmailPassword
+                  ? 'Change your account password'
+                  : 'Add a password so you can log in without Google'}
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {!hasEmailPassword && (
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-[#FBBF24]/40 text-[9px] font-black uppercase">
+                Set Password
+              </span>
+            )}
+            <CaretRight size={16} className="text-text-secondary" />
+          </div>
+        </div>
+
+        <div
           onClick={() => setIsPrivacyOpen(true)}
           className="p-4 flex items-center justify-between cursor-pointer hover:bg-surface transition-colors"
         >
@@ -1602,6 +1678,87 @@ export default function ProfilePage() {
                 className="w-full bg-[#FBBF24] text-text-primary py-3.5 rounded-2xl font-black text-xs shadow-md hover:bg-[#F59E0B] active:scale-95 transition-all"
               >
                 Save Changes
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Set / Update Account Password Modal */}
+      {isPasswordModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in"
+        >
+          <div className="w-full max-w-sm bg-surface border border-border rounded-3xl p-5 space-y-4 shadow-2xl animate-in zoom-in-95">
+            <div className="flex items-center justify-between pb-2 border-b border-border">
+              <div>
+                <h3 className="text-sm font-black text-text-primary">
+                  {hasEmailPassword ? 'Update Account Password' : 'Enable Email & Password Login'}
+                </h3>
+                <p className="text-[10px] text-text-secondary">
+                  {userEmail ? `For ${userEmail}` : 'Sign in anytime with email & password or Google'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsPasswordModalOpen(false)}
+                className="p-1.5 rounded-xl text-text-secondary hover:text-text-primary hover:bg-card cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {passwordError && (
+              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-red-950/30 border border-rose-200 dark:border-rose-900/40 text-rose-700 dark:text-rose-400 text-xs font-bold">
+                {passwordError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveAccountPassword} className="space-y-3">
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-text-secondary block">New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newAccountPassword}
+                  onChange={(e) => setNewAccountPassword(e.target.value)}
+                  placeholder="At least 6 characters"
+                  autoComplete="new-password"
+                  className="w-full px-3.5 py-2.5 rounded-2xl bg-card border border-border text-xs text-text-primary focus:outline-none focus:border-[#FBBF24]"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-text-secondary block">Confirm Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={confirmAccountPassword}
+                  onChange={(e) => setConfirmAccountPassword(e.target.value)}
+                  placeholder="Re-enter your password"
+                  autoComplete="new-password"
+                  className="w-full px-3.5 py-2.5 rounded-2xl bg-card border border-border text-xs text-text-primary focus:outline-none focus:border-[#FBBF24]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingPassword}
+                className="w-full py-3.5 rounded-2xl bg-[#FBBF24] hover:bg-[#F59E0B] text-[#1A1610] font-black text-xs shadow-md active:scale-95 transition-all cursor-pointer disabled:opacity-60 flex items-center justify-center gap-2"
+              >
+                {savingPassword ? (
+                  <>
+                    <CircleNotch size={16} className="animate-spin" />
+                    <span>Saving...</span>
+                  </>
+                ) : (
+                  <span>{hasEmailPassword ? 'Update Password' : 'Save Password for Email Login'}</span>
+                )}
               </button>
             </form>
           </div>

@@ -97,7 +97,7 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    const { chatId, isSquareConnection } = resolved.data
+    const { chatId, isSquareConnection, connection } = resolved.data
 
     // Feature throttling for Square Connections (no nudges or clockin invites)
     if (isSquareConnection && (messageType === 'nudge' || messageType === 'clockin_invite')) {
@@ -174,21 +174,28 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    try {
-      const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
-      await dispatchServerNotification({
-        supabase,
-        senderId: user.id,
-        senderName,
-        targetUserIds: [recipientId],
-        type: notifType,
-        title: notifTitle,
-        message: notifBody,
-        url: `/buddy-chat/${user.id}`,
-        icon: notifIcon,
-      })
-    } catch (notifErr) {
-      console.error('Buddy message notification error (non-fatal):', notifErr)
+    const shouldSkipClockInAlert =
+      messageType === 'clockin_invite' &&
+      (connection?.permissions?.shareLiveSession === false ||
+        connection?.permissions?.sendNotificationOnStart === false)
+
+    if (!shouldSkipClockInAlert) {
+      try {
+        const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
+        await dispatchServerNotification({
+          supabase,
+          senderId: user.id,
+          senderName,
+          targetUserIds: [recipientId],
+          type: notifType,
+          title: notifTitle,
+          message: notifBody,
+          url: `/buddy-chat/${user.id}`,
+          icon: notifIcon,
+        })
+      } catch (notifErr) {
+        console.error('Buddy message notification error (non-fatal):', notifErr)
+      }
     }
 
     return NextResponse.json({

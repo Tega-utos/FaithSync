@@ -36,6 +36,8 @@ export interface ActiveSession {
   targetSeconds: number
   isActive: boolean
   isPaused: boolean
+  backgroundCapReached?: boolean
+  backgroundCapSeconds?: number
   startedAt: string | null
   lastResumeTimestamp: number | null
   accumulatedSeconds: number
@@ -111,6 +113,8 @@ const initialSession: ActiveSession = {
   targetSeconds: 900,
   isActive: false,
   isPaused: false,
+  backgroundCapReached: false,
+  backgroundCapSeconds: undefined,
   startedAt: null,
   lastResumeTimestamp: null,
   accumulatedSeconds: 0,
@@ -122,12 +126,15 @@ const initialSession: ActiveSession = {
 
 const TimerContext = createContext<TimerContextValue | null>(null)
 
+const BACKGROUND_GRACE_SECONDS = 15 * 60 // 15m grace past target so overnight passive counting is impossible
+
 export function TimerProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<ActiveSession>(initialSession)
   const [isSummaryOpen, setIsSummaryOpen] = useState(false)
   const intervalRef = useRef<NodeJS.Timeout | null>(null)
+  const hiddenSinceRef = useRef<number | null>(null)
 
-  // 1. Restore timer from localStorage on client mount with absolute timestamp sync
+  // 1. Restore timer from localStorage on client mount with overnight background-cap protection
   useEffect(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY)
@@ -135,8 +142,22 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
         const parsed: ActiveSession = JSON.parse(saved)
         if (parsed.isActive) {
           const exactTotal = getSessionElapsedSeconds(parsed)
-          parsed.durationSeconds = exactTotal
-          parsed.secondsElapsed = exactTotal
+          const capSecs =
+            parsed.backgroundCapSeconds ||
+            (parsed.targetDurationSeconds || 900) + BACKGROUND_GRACE_SECONDS
+
+          if (!parsed.isPaused && exactTotal >= capSecs) {
+            parsed.isPaused = true
+            parsed.lastResumeTimestamp = null
+            parsed.accumulatedSeconds = capSecs
+            parsed.durationSeconds = capSecs
+            parsed.secondsElapsed = capSecs
+            parsed.backgroundCapReached = true
+            parsed.backgroundCapSeconds = capSecs
+          } else {
+            parsed.durationSeconds = exactTotal
+            parsed.secondsElapsed = exactTotal
+          }
         }
         setSession(parsed)
       }
@@ -174,7 +195,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
       return
     }
 
-    const syncElapsed = () => {
+    const syncElapsed = (returningFromBackground = false) => {
       setSession((prev) => {
         if (!prev.isActive || prev.isPaused || !prev.lastResumeTimestamp) return prev
         const exactTotalSecs = getSessionElapsedSeconds(prev)
@@ -195,6 +216,27 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
+        // Overnight / passive background protection:
+        // Allow screen-off prayer up to target + 15m grace, then auto-pause and ask if still praying
+        const capSecs =
+          prev.backgroundCapSeconds ||
+          (prev.targetDurationSeconds || 900) + BACKGROUND_GRACE_SECONDS
+        const isAwayOrHidden =
+          returningFromBackground || (typeof document !== 'undefined' && document.hidden)
+
+        if (isAwayOrHidden && exactTotalSecs >= capSecs) {
+          return {
+            ...prev,
+            isPaused: true,
+            lastResumeTimestamp: null,
+            accumulatedSeconds: capSecs,
+            durationSeconds: capSecs,
+            secondsElapsed: capSecs,
+            backgroundCapReached: true,
+            backgroundCapSeconds: capSecs,
+          }
+        }
+
         if (exactTotalSecs === prev.durationSeconds) return prev
         return {
           ...prev,
@@ -205,15 +247,18 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     }
 
     // Immediate calculation on start/resume
-    syncElapsed()
-    intervalRef.current = setInterval(syncElapsed, 1000)
+    syncElapsed(false)
+    intervalRef.current = setInterval(() => syncElapsed(false), 1000)
 
-    // Background & Tab Switching: Recalculate immediately from startTimestamp
+    // Background & Tab Switching: Recalculate immediately with overnight cap check
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        syncElapsed()
+        const wasHidden = hiddenSinceRef.current !== null
+        hiddenSinceRef.current = null
+        syncElapsed(wasHidden)
         requestScreenWakeLock()
       } else if (document.visibilityState === 'hidden') {
+        hiddenSinceRef.current = Date.now()
         setSession((prev) => {
           if (prev.isActive) {
             try {
@@ -226,7 +271,9 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     }
 
     const handleWindowFocus = () => {
-      syncElapsed()
+      const wasHidden = hiddenSinceRef.current !== null
+      hiddenSinceRef.current = null
+      syncElapsed(wasHidden)
     }
 
     document.addEventListener('visibilitychange', handleVisibilityChange)
@@ -263,9 +310,16 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   const resumeTimer = useCallback(() => {
     setSession((prev) => {
       if (!prev.isActive || !prev.isPaused) return prev
+      const currentSecs = prev.accumulatedSeconds || prev.durationSeconds || 0
+      const baseCap = (prev.targetDurationSeconds || 900) + BACKGROUND_GRACE_SECONDS
+      const nextCap = prev.backgroundCapReached
+        ? currentSecs + BACKGROUND_GRACE_SECONDS
+        : Math.max(prev.backgroundCapSeconds || baseCap, baseCap)
       return {
         ...prev,
         isPaused: false,
+        backgroundCapReached: false,
+        backgroundCapSeconds: nextCap,
         lastResumeTimestamp: Date.now(),
       }
     })
