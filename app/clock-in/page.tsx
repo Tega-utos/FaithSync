@@ -161,7 +161,7 @@ export default function ClockInPage() {
         'timeline',
         [scriptureSegment]
       )
-      startLockScreenSession(discParam, focusParam)
+      startLockScreenSession(scriptureSegment, discParam)
       requestScreenWakeLock()
 
       // Clean query params so reload doesn't re-trigger
