@@ -1,6 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  images: {
+    qualities: [75, 100],
+  },
   allowedDevOrigins: [
     "*.run.app",
     "*.europe-west2.run.app",
