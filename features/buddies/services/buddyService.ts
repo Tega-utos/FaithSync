@@ -442,18 +442,8 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
       }
     >()
 
-    if (sessionsRes.data) {
-      sessionsRes.data.forEach((s: any) => {
-        if (s.user_id && !s.ended_at) {
-          liveUsersMap.set(s.user_id, {
-            discipline: s.type === 'study' ? 'study' : 'prayer',
-            startedAt: s.started_at,
-            durationMins: 15,
-          })
-        }
-      })
-    }
-
+    // Only genuine active, un-ended Buddy clockin_invite sessions between this pair should show "Join Live"
+    // (Never show "Join Live" for a buddy's private solo session or orphaned sessions row!)
     if (messagesRes.data) {
       const now = Date.now()
       const latestEndedByPartner = new Map<string, number>()

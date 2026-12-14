@@ -349,20 +349,8 @@ export async function fetchDashboardData(forceFresh = false): Promise<DashboardD
 
     const liveBuddiesMap = new Map<string, { discipline: 'prayer' | 'study'; focusText?: string }>()
 
-    ;(buddySessionsRes.data || []).forEach((s: any) => {
-      if (
-        s.is_complete === false &&
-        !s.ended_at &&
-        s.started_at &&
-        new Date(s.started_at).getTime() > Date.now() - 2 * 60 * 60 * 1000
-      ) {
-        liveBuddiesMap.set(s.user_id, {
-          discipline: s.type === 'study' ? 'study' : 'prayer',
-        })
-      }
-    })
-
-    // Track the latest "session ended" system marker per buddy pair
+    // Only genuine active, un-ended Buddy clockin_invite sessions between this pair should show "Join Live"
+    // (Never show "Join Live" for a buddy's private solo session or orphaned sessions row!)
     const latestEndedMsByPartner = new Map<string, number>()
     ;(liveMessagesRes.data || []).forEach((m: any) => {
       if (m.message_type !== 'system') return
