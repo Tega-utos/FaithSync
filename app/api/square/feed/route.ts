@@ -51,13 +51,30 @@ export async function GET(req: NextRequest) {
     const postIds = posts.map((p: any) => p.id)
     const userIds = Array.from(new Set(posts.map((p: any) => p.user_id).filter(Boolean)))
 
-    // 2. Fetch profiles for authors with comprehensive name fields
+    // 2. Fetch profiles for non-anonymous authors only
+    const nonAnonUserIds = Array.from(
+      new Set(
+        posts
+          .filter(
+            (p: any) =>
+              !(
+                p.is_anonymous === true ||
+                p.is_anonymous === 'true' ||
+                p.is_anonymous === 1 ||
+                p.is_anonymous === 't'
+              )
+          )
+          .map((p: any) => p.user_id)
+          .filter(Boolean)
+      )
+    )
+
     const profileMap: Record<string, any> = {}
-    if (userIds.length > 0) {
+    if (nonAnonUserIds.length > 0) {
       const { data: profileRows, error: profileErr } = await (supabase
         .from('profiles') as any)
-        .select('id, display_name, full_name, username, avatar_url, church, email, preferences')
-        .in('id', userIds)
+        .select('id, display_name, username, avatar_url, church, preferences')
+        .in('id', nonAnonUserIds)
 
       if (!profileErr && profileRows) {
         profileRows.forEach((pr: any) => {
@@ -175,7 +192,7 @@ export async function GET(req: NextRequest) {
       return {
         id: p.id,
         user_id: isAnon ? '' : p.user_id,
-        author_id: p.user_id,
+        author_id: isAnon ? (isSelf ? p.user_id : '') : p.user_id,
         content: p.content || '',
         verse_reference: p.verse_reference || null,
         scripture_reference: p.scripture_reference || p.verse_reference || null,

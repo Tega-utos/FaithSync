@@ -293,6 +293,8 @@ export default function BuddyChatPage() {
     isSpeakerMuted,
     isSelfSpeaking,
     hasMicPermission,
+    micErrorReason,
+    voiceStatus,
     activePeers,
     audioBlocked,
     unlockAudio,
@@ -303,6 +305,7 @@ export default function BuddyChatPage() {
     userId: currentUser?.id || null,
     userName: currentUser?.user_metadata?.full_name || 'Accountability Buddy',
     isEnabled: isLiveOverlayOpen,
+    startUnmuted: true,
     onSpeakingChange: (isSpeaking) => {
       ambientSound.duck(isSpeaking || isBuddySpeaking)
     },
@@ -941,8 +944,11 @@ export default function BuddyChatPage() {
     } catch (err: any) {
       console.error('Send invite error:', err)
       setMessages((prev) => prev.filter((m) => m.id !== tempId))
+      setIsLiveOverlayOpen(false)
+      setIsLiveMinimized(false)
+      setLiveStartedAtMs(null)
       setToastMessage(err?.message || 'Failed to send Clock-In invite.')
-      setTimeout(() => setToastMessage(null), 3500)
+      setTimeout(() => setToastMessage(null), 4000)
     }
   }
 
@@ -1014,8 +1020,11 @@ export default function BuddyChatPage() {
     } catch (err: any) {
       console.error('Instant clock-in invite error:', err)
       setMessages((prev) => prev.filter((m) => m.id !== tempId))
+      setIsLiveOverlayOpen(false)
+      setIsLiveMinimized(false)
+      setLiveStartedAtMs(null)
       setToastMessage(err?.message || 'Failed to send Clock-In invite.')
-      setTimeout(() => setToastMessage(null), 3500)
+      setTimeout(() => setToastMessage(null), 4000)
     }
   }
 
@@ -1078,7 +1087,16 @@ export default function BuddyChatPage() {
       const syncData = await syncRes.json()
       if (syncData?.success) {
         if (syncData.isActive === false) {
+          const endedIso = new Date().toISOString()
           setIsLiveOverlayOpen(false)
+          setIsLiveMinimized(false)
+          setActiveLiveMessageId(null)
+          setLiveStartedAtMs(null)
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === msg.id ? { ...m, meta: { ...(m.meta || {}), endedAt: endedIso } } : m
+            )
+          )
           setToastMessage('This live clock-in session has already ended.')
           setTimeout(() => setToastMessage(null), 3000)
           return
@@ -1091,7 +1109,7 @@ export default function BuddyChatPage() {
     } catch {}
   }
 
-  // Auto-join Live Devotion Room when arriving via ?joinLive=true
+  // Auto-join Live Devotion Room when arriving via ?joinLive=true (ONLY if a session is genuinely still live)
   useEffect(() => {
     if (!joinLiveParam || autoJoinedLiveRef.current || loading || !currentUser) return
 
@@ -1099,25 +1117,28 @@ export default function BuddyChatPage() {
       .reverse()
       .find((m) => {
         if (m.message_type !== 'clockin_invite' || !m.meta) return false
+        const createdMs = new Date(m.created_at).getTime()
+        const newerEnd = messages.find(
+          (other) =>
+            other.message_type === 'system' &&
+            new Date(other.created_at).getTime() >= createdMs &&
+            (Boolean((other.meta as any)?.sessionEnded || (other.meta as any)?.endedAt) ||
+              String(other.content || '').toLowerCase().includes('ended'))
+        )
         const startVal = m.meta.startedAt || m.created_at
         const durationMins = Number(m.meta.durationMins) || 15
-        return getDevotionState(startVal, durationMins, (m.meta as any)?.endedAt) === 'live'
+        return getDevotionState(startVal, durationMins, (m.meta as any)?.endedAt || newerEnd?.created_at) === 'live'
       })
 
+    autoJoinedLiveRef.current = true
     if (activeInvite) {
-      autoJoinedLiveRef.current = true
       handleJoinSession(activeInvite)
-    } else if (joinLiveParam) {
-      autoJoinedLiveRef.current = true
-      setLiveDiscipline('prayer')
-      setLiveTargetMins(15)
-      setLiveFocusText('Live Devotion Altar')
-      setLiveStartedAtMs(Date.now())
-      setLiveDurationSecs(0)
-      setIsLiveOverlayOpen(true)
-      playChime()
+    } else {
+      setToastMessage('This clock-in session has already ended.')
+      setTimeout(() => setToastMessage(null), 3500)
+      router.replace(`/buddy-chat/${buddyId}`)
     }
-  }, [joinLiveParam, loading, messages, currentUser])
+  }, [joinLiveParam, loading, messages, currentUser, buddyId, router])
 
   // Open Nudge Composer Modal from 3-dots menu
   const handleOpenNudgeModal = () => {
@@ -1275,13 +1296,45 @@ export default function BuddyChatPage() {
   // In 1-on-1 Buddy sessions, leaving early saves your own minutes without kicking your buddy out
   // if they are still present in the room; the room closes when both leave or time reaches 00:00.
   const handleConfirmEndSession = async () => {
+    const endedIso = new Date().toISOString()
+    const elapsedSnapshot = liveDurationSecs
+    const disciplineSnapshot = liveDiscipline
+    // Resolve the invite message ID (fallback to latest live invite if activeLiveMessageId was unset)
+    const matchingInvite =
+      messages.find((m) => m.id === activeLiveMessageId) ||
+      [...messages].reverse().find(
+        (m) =>
+          m.message_type === 'clockin_invite' &&
+          m.meta &&
+          getDevotionState(m.meta.startedAt || m.created_at, Number(m.meta.durationMins) || 15, (m.meta as any)?.endedAt) === 'live'
+      )
+    const targetMessageId = activeLiveMessageId || matchingInvite?.id || null
+    const isCreator = Boolean(matchingInvite?.sender_id && matchingInvite.sender_id === currentUser?.id)
+    const shouldEndForAll = isCreator || !isBuddyPresentInRoom || hasReachedLiveTarget
+    const roomId = currentUser ? `buddy-${[currentUser.id, buddyId].sort().join('_')}` : `buddy-${buddyId}`
+
+    // 1. Immediately close overlay & reset live state so user is NEVER stuck
     setShowEndConfirm(false)
     setIsLiveOverlayOpen(false)
     setIsLiveMinimized(false)
     setIsLiveAudioMenuOpen(false)
+    setActiveLiveMessageId(null)
+    setLiveStartedAtMs(null)
 
-    const shouldEndForAll = !isBuddyPresentInRoom || hasReachedLiveTarget
-    const roomId = currentUser ? `buddy-${[currentUser.id, buddyId].sort().join('_')}` : `buddy-${buddyId}`
+    if (joinLiveParam) {
+      router.replace(`/buddy-chat/${buddyId}`)
+    }
+
+    // 2. Optimistically stamp endedAt locally on ALL un-ended clockin_invite cards when closing for all
+    if (shouldEndForAll) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.message_type === 'clockin_invite' && !(m.meta as any)?.endedAt
+            ? { ...m, meta: { ...(m.meta || {}), endedAt: endedIso } }
+            : m
+        )
+      )
+    }
 
     try {
       const supabase = createClient()
@@ -1290,38 +1343,58 @@ export default function BuddyChatPage() {
       if (session?.access_token) headers['Authorization'] = `Bearer ${session.access_token}`
 
       // Persist Completed Devotion Session & conditionally stamp meta.endedAt
-      await fetch('/api/session/live', {
+      const res = await fetch('/api/session/live', {
         method: 'POST',
         headers,
         body: JSON.stringify({
           action: 'end',
           liveRoomId: roomId,
-          messageId: activeLiveMessageId,
+          messageId: targetMessageId,
           recipientId: buddyId,
-          discipline: liveDiscipline,
+          discipline: disciplineSnapshot,
           startedAt: liveStartedAtMs ? new Date(liveStartedAtMs).toISOString() : undefined,
-          elapsedSeconds: liveDurationSecs,
+          elapsedSeconds: elapsedSnapshot,
           targetMins: liveTargetMins,
           focusText: liveFocusText || `Buddy Session with ${buddyName}`,
           endForAll: shouldEndForAll,
         }),
       })
+
+      // Fallback direct meta.endedAt stamp if server update did not apply
+      if (shouldEndForAll && targetMessageId && (!res.ok || !matchingInvite?.meta?.endedAt)) {
+        try {
+          await (supabase.from('messages') as any)
+            .update({
+              meta: { ...(matchingInvite?.meta || {}), endedAt: endedIso },
+            })
+            .eq('id', targetMessageId)
+        } catch {}
+      }
     } catch (err) {
       console.error('Failed to log live session via API:', err)
     }
-
-    setActiveLiveMessageId(null)
-    setLiveStartedAtMs(null)
 
     if (currentUser) {
       if (shouldEndForAll) {
         broadcastBuddyLiveState(buddyId, currentUser.id, 'end')
       }
-      const refreshed = await fetchBuddyMessages(buddyId, currentUser.id)
-      setMessages((prev) => mergeServerMessages(prev, refreshed as any))
+      try {
+        const refreshed = await fetchBuddyMessages(buddyId, currentUser.id)
+        setMessages((prev) =>
+          mergeServerMessages(prev, refreshed as any).map((m) =>
+            shouldEndForAll && targetMessageId && m.id === targetMessageId && !(m.meta as any)?.endedAt
+              ? { ...m, meta: { ...(m.meta || {}), endedAt: endedIso } }
+              : m
+          )
+        )
+      } catch {}
     }
 
-    setToastMessage(`Logged ${Math.max(1, Math.round(liveDurationSecs / 60))}m of ${liveDiscipline}! ✓`)
+    if (disciplineSnapshot === 'prayer' && elapsedSnapshot < 60) {
+      setToastMessage('Prayer session under 1 minute was not counted (void).')
+    } else {
+      setToastMessage(`Logged ${Math.max(1, Math.round(elapsedSnapshot / 60))}m of ${disciplineSnapshot}! ✓`)
+    }
     setTimeout(() => setToastMessage(null), 3500)
 
     // Immediately refresh Dashboard rings, Weekly Progress & Streak cache
@@ -1607,8 +1680,8 @@ export default function BuddyChatPage() {
         </div>
       )}
 
-      {/* 2. The Feed (3 Distinct Message Types) */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-3">
+      {/* 2. The Feed (Grouped with Date Dividers & Clear Sender Indications) */}
+      <div className="flex-1 overflow-y-auto px-4 py-4">
         {messages.length === 0 && (
           <div className="py-16 text-center space-y-2 flex flex-col items-center">
             <div className="w-12 h-12 rounded-full bg-card border border-border flex items-center justify-center text-[#FBBF24] shadow-xs">
@@ -1620,10 +1693,69 @@ export default function BuddyChatPage() {
             </p>
           </div>
         )}
-        {messages.map((msg) => {
+        {messages.map((msg, idx) => {
           const isMe = msg.sender_id === (currentUser?.id || 'me')
+          const prevMsg = idx > 0 ? messages[idx - 1] : null
+          const msgDate = new Date(msg.created_at)
+          const prevDate = prevMsg ? new Date(prevMsg.created_at) : null
+          const showDateDivider =
+            !prevDate || msgDate.toDateString() !== prevDate.toDateString()
 
-          // Type 3: Timer Invites (Large, Premium Black Interactive Cards with Hostless Lifecycle)
+          const isSameSenderGroup =
+            !showDateDivider &&
+            prevMsg &&
+            prevMsg.sender_id === msg.sender_id &&
+            prevMsg.message_type !== 'system' &&
+            prevMsg.message_type !== 'clockin_invite' &&
+            prevMsg.message_type !== 'nudge' &&
+            msgDate.getTime() - (prevDate?.getTime() || 0) < 5 * 60 * 1000
+
+          const todayStr = new Date().toDateString()
+          const yesterday = new Date()
+          yesterday.setDate(yesterday.getDate() - 1)
+          const dateLabel =
+            msgDate.toDateString() === todayStr
+              ? 'Today'
+              : msgDate.toDateString() === yesterday.toDateString()
+              ? 'Yesterday'
+              : msgDate.toLocaleDateString([], { month: 'short', day: 'numeric' })
+
+          const timeLabel = msgDate.toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+
+          const spacingClass = idx === 0 ? '' : isSameSenderGroup ? 'mt-1.5' : 'mt-4'
+
+          const dateDividerEl = showDateDivider ? (
+            <div className="flex items-center gap-3 my-4">
+              <div className="flex-1 h-px bg-border/60" />
+              <span className="px-2.5 py-0.5 rounded-full bg-surface border border-border/70 text-[10px] font-bold text-text-muted uppercase tracking-wider">
+                {dateLabel}
+              </span>
+              <div className="flex-1 h-px bg-border/60" />
+            </div>
+          ) : null
+
+          const senderHeaderEl = !isSameSenderGroup ? (
+            <div className={`flex items-center gap-1.5 mb-1 px-1 ${isMe ? 'justify-end' : 'justify-start'}`}>
+              {!isMe && (
+                <div className="w-5 h-5 rounded-full overflow-hidden bg-[#FBBF24]/20 border border-[#FBBF24]/40 text-[#B38F24] dark:text-[#FBBF24] text-[9px] font-black flex items-center justify-center shrink-0">
+                  {buddyAvatar ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={buddyAvatar} alt={buddyName} className="w-full h-full object-cover" />
+                  ) : (
+                    buddyName.charAt(0).toUpperCase()
+                  )}
+                </div>
+              )}
+              <span className={`text-[10px] font-extrabold tracking-tight ${isMe ? 'text-[#B38F24] dark:text-[#FBBF24]' : 'text-text-secondary'}`}>
+                {isMe ? 'You' : buddyName}
+              </span>
+            </div>
+          ) : null
+
+          // Type 3: Timer Invites (Large, Premium Interactive Cards with Hostless Lifecycle)
           if (msg.message_type === 'clockin_invite') {
             const discipline = msg.meta?.discipline || 'prayer'
             const durationMins = msg.meta?.durationMins || 15
@@ -1637,8 +1769,16 @@ export default function BuddyChatPage() {
             const durationMs = durationMins * 60 * 1000
             const now = currentTimeTick
 
-            // Single source of truth devotion state (respects server-stamped endedAt)
-            const endedAt = (msg.meta as any)?.endedAt
+            // Single source of truth devotion state (respects server-stamped endedAt OR any newer system end marker)
+            const msgCreatedMs = new Date(msg.created_at).getTime()
+            const newerEndSystemMsg = messages.find(
+              (other) =>
+                other.message_type === 'system' &&
+                new Date(other.created_at).getTime() >= msgCreatedMs &&
+                (Boolean((other.meta as any)?.sessionEnded || (other.meta as any)?.endedAt) ||
+                  String(other.content || '').toLowerCase().includes('ended'))
+            )
+            const endedAt = (msg.meta as any)?.endedAt || newerEndSystemMsg?.created_at
             const devotionState = getDevotionState(targetStartTime, durationMins, endedAt)
             const isScheduledInFuture = devotionState === 'scheduled'
             const isLiveNow = devotionState === 'live'
@@ -1658,7 +1798,9 @@ export default function BuddyChatPage() {
             const remainingMins = Math.max(1, Math.ceil(getRemainingSeconds(targetStartTime, durationMins) / 60))
 
             return (
-              <div key={msg.id} className="w-full flex justify-center my-3">
+              <React.Fragment key={msg.id}>
+                {dateDividerEl}
+                <div className="w-full flex justify-center my-4">
                 <div
                   onClick={() => {
                     if (isLiveNow) handleJoinSession(msg)
@@ -1688,8 +1830,8 @@ export default function BuddyChatPage() {
                         <h4 className="text-sm font-black text-text-primary tracking-tight">
                           Clock-in Invite
                         </h4>
-                        <span className="text-xs text-text-secondary font-mono-tabular">
-                          {durationMins} mins • {discipline}
+                        <span className="text-[11px] text-text-secondary font-medium block">
+                          Started by <strong className="text-text-primary">{isMe ? 'You' : buddyName}</strong> • {durationMins}m {discipline}
                         </span>
                       </div>
                     </div>
@@ -1754,6 +1896,7 @@ export default function BuddyChatPage() {
                   )}
                 </div>
               </div>
+              </React.Fragment>
             )
           }
 
@@ -1764,7 +1907,9 @@ export default function BuddyChatPage() {
             const nudgeHeading = isMe ? `You nudged ${buddyName}` : `${buddyName} nudged you`
 
             return (
-              <div key={msg.id} className="w-full flex justify-center my-2">
+              <React.Fragment key={msg.id}>
+                {dateDividerEl}
+                <div className="w-full flex justify-center my-3">
                 <div className="w-full max-w-xs sm:max-w-sm rounded-2xl bg-gradient-to-br from-amber-500/15 via-[#FBBF24]/15 to-amber-500/10 dark:from-amber-950/50 dark:via-[#1E1B16] dark:to-amber-950/40 border border-[#FBBF24]/45 px-4 py-3 shadow-xs space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -1792,17 +1937,21 @@ export default function BuddyChatPage() {
                   )}
                 </div>
               </div>
+              </React.Fragment>
             )
           }
 
           // Type 3: System Updates (Centralized Gray Text Blocks)
           if (msg.message_type === 'system') {
             return (
-              <div key={msg.id} className="w-full flex justify-center my-1.5">
-                <span className="px-3.5 py-1.5 rounded-full bg-[#E5E7EB]/80 dark:bg-neutral-800 text-[10px] font-bold text-text-primary dark:text-neutral-200 border border-transparent dark:border-white/10 max-w-xs text-center shadow-xs">
-                  {msg.content}
-                </span>
-              </div>
+              <React.Fragment key={msg.id}>
+                {dateDividerEl}
+                <div className="w-full flex justify-center my-3">
+                  <span className="px-3.5 py-1.5 rounded-full bg-[#E5E7EB]/80 dark:bg-neutral-800 text-[10px] font-bold text-text-primary dark:text-neutral-200 border border-transparent dark:border-white/10 max-w-xs text-center shadow-xs">
+                    {msg.content}
+                  </span>
+                </div>
+              </React.Fragment>
             )
           }
 
@@ -1810,36 +1959,34 @@ export default function BuddyChatPage() {
           if (msg.message_type === 'image' || (msg as any).meta?.imageUrl) {
             const imgUrl = (msg as any).meta?.imageUrl || msg.content
             return (
-              <div
-                key={msg.id}
-                className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
-              >
-                <div
-                  className={`max-w-[78%] rounded-2xl overflow-hidden border shadow-xs ${
-                    isMe
-                      ? 'border-[#0E0E0E] dark:border-white/15 bg-[#0E0E0E] dark:bg-neutral-800 text-white rounded-br-xs'
-                      : 'border-border dark:border-white/10 bg-card text-text-primary rounded-bl-xs'
-                  }`}
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={imgUrl}
-                    alt="Shared picture"
-                    className="w-full max-h-72 object-cover rounded-2xl cursor-pointer hover:opacity-95 transition-opacity"
-                    onClick={() => {
-                      if (typeof window !== 'undefined') {
-                        window.open(imgUrl, '_blank')
-                      }
-                    }}
-                  />
+              <React.Fragment key={msg.id}>
+                {dateDividerEl}
+                <div className={`flex flex-col ${spacingClass} ${isMe ? 'items-end' : 'items-start'}`}>
+                  {senderHeaderEl}
+                  <div
+                    className={`max-w-[78%] rounded-2xl overflow-hidden border shadow-xs ${
+                      isMe
+                        ? 'border-[#141414] dark:border-[#FBBF24]/60 bg-[#141414] dark:bg-[#FBBF24]/15 text-white rounded-tr-xs'
+                        : 'border-border dark:border-white/10 bg-card text-text-primary rounded-tl-xs'
+                    }`}
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={imgUrl}
+                      alt="Shared picture"
+                      className="w-full max-h-72 object-cover rounded-2xl cursor-pointer hover:opacity-95 transition-opacity"
+                      onClick={() => {
+                        if (typeof window !== 'undefined') {
+                          window.open(imgUrl, '_blank')
+                        }
+                      }}
+                    />
+                  </div>
+                  <span className="text-[10px] text-text-muted mt-1 px-1.5 font-mono-tabular">
+                    {timeLabel}
+                  </span>
                 </div>
-                <span className="text-[9px] text-text-muted mt-0.5 px-1 font-mono-tabular">
-                  {new Date(msg.created_at).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
-                </span>
-              </div>
+              </React.Fragment>
             )
           }
 
@@ -1864,74 +2011,70 @@ export default function BuddyChatPage() {
             }
 
             return (
-              <div
-                key={msg.id}
-                className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
-              >
-                <div
-                  className={`max-w-[88%] sm:max-w-md p-4 rounded-3xl text-xs space-y-2.5 border shadow-md transition-all ${
-                    isMe
-                      ? 'border-[#FBBF24]/40 bg-[#FDF9F1] dark:bg-[#1E1B16] text-text-primary rounded-br-xs'
-                      : 'border-border bg-card text-text-primary rounded-bl-xs'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-border/60">
-                    <div className="flex items-center gap-2 text-xs font-black text-[#D97706] dark:text-[#FBBF24]">
-                      <div className="w-6 h-6 rounded-full bg-[#FBBF24]/20 flex items-center justify-center">
-                        <BookOpen size={14} weight="fill" className="text-[#D97706] dark:text-[#FBBF24]" />
+              <React.Fragment key={msg.id}>
+                {dateDividerEl}
+                <div className={`flex flex-col ${spacingClass} ${isMe ? 'items-end' : 'items-start'}`}>
+                  {senderHeaderEl}
+                  <div
+                    className={`max-w-[88%] sm:max-w-md p-4 rounded-3xl text-xs space-y-2.5 border shadow-md transition-all ${
+                      isMe
+                        ? 'border-[#FBBF24]/50 bg-[#FDF9F1] dark:bg-[#1E1B16] text-text-primary rounded-tr-xs'
+                        : 'border-border bg-card text-text-primary rounded-tl-xs'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-border/60">
+                      <div className="flex items-center gap-2 text-xs font-black text-[#D97706] dark:text-[#FBBF24]">
+                        <div className="w-6 h-6 rounded-full bg-[#FBBF24]/20 flex items-center justify-center">
+                          <BookOpen size={14} weight="fill" className="text-[#D97706] dark:text-[#FBBF24]" />
+                        </div>
+                        <span className="tracking-tight">{verseRef}</span>
                       </div>
-                      <span className="tracking-tight">{verseRef}</span>
+                      {versionId && (
+                        <span className="px-2 py-0.5 rounded-md bg-black/5 dark:bg-white/10 text-[10px] font-extrabold uppercase tracking-wider text-text-secondary">
+                          {versionId}
+                        </span>
+                      )}
                     </div>
-                    {versionId && (
-                      <span className="px-2 py-0.5 rounded-md bg-black/5 dark:bg-white/10 text-[10px] font-extrabold uppercase tracking-wider text-text-secondary">
-                        {versionId}
-                      </span>
+                    {verseText ? (
+                      <div className="p-3 rounded-2xl bg-surface/80 dark:bg-black/20 border border-border/50">
+                        <p className="text-[13px] italic font-serif leading-relaxed text-text-primary whitespace-pre-line">
+                          &ldquo;{verseText}&rdquo;
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="p-2.5 rounded-xl bg-surface/60">
+                        <ScriptureText reference={verseRef} versionId={(msg as any).meta?.versionId || 'web'} />
+                      </div>
                     )}
                   </div>
-                  {verseText ? (
-                    <div className="p-3 rounded-2xl bg-surface/80 dark:bg-black/20 border border-border/50">
-                      <p className="text-[13px] italic font-serif leading-relaxed text-text-primary whitespace-pre-line">
-                        &ldquo;{verseText}&rdquo;
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="p-2.5 rounded-xl bg-surface/60">
-                      <ScriptureText reference={verseRef} versionId={(msg as any).meta?.versionId || 'web'} />
-                    </div>
-                  )}
+                  <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-1 px-1.5 font-mono-tabular">
+                    {timeLabel}
+                  </span>
                 </div>
-                <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-0.5 px-1 font-mono-tabular">
-                  {new Date(msg.created_at).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
-                </span>
-              </div>
+              </React.Fragment>
             )
           }
 
-          // Type 1: Standard Texts (Sent Gold/Onyx vs Received Gray/White)
+          // Type 1: Standard Texts (Clear High-Contrast Sent vs Received Bubbles)
           return (
-            <div
-              key={msg.id}
-              className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
-            >
-              <div
-                className={`max-w-[78%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed shadow-xs ${
-                  isMe
-                    ? 'bg-[#0E0E0E] text-white dark:bg-neutral-800 dark:text-neutral-100 border border-transparent dark:border-neutral-700 rounded-br-xs'
-                    : 'bg-card text-text-primary dark:text-neutral-100 border border-border dark:border-neutral-700/80 rounded-bl-xs'
-                }`}
-              >
-                <p className="whitespace-pre-line">{msg.content}</p>
+            <React.Fragment key={msg.id}>
+              {dateDividerEl}
+              <div className={`flex flex-col ${spacingClass} ${isMe ? 'items-end' : 'items-start'}`}>
+                {senderHeaderEl}
+                <div
+                  className={`max-w-[80%] sm:max-w-[72%] px-3.5 py-2.5 rounded-2xl text-[13px] leading-relaxed shadow-xs ${
+                    isMe
+                      ? 'bg-[#141414] text-white dark:bg-[#FBBF24] dark:text-[#1A1610] dark:font-medium rounded-tr-xs'
+                      : 'bg-card text-text-primary border border-border rounded-tl-xs'
+                  }`}
+                >
+                  <p className="whitespace-pre-line break-words">{msg.content}</p>
+                </div>
+                <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-1 px-1.5 font-mono-tabular">
+                  {timeLabel}
+                </span>
               </div>
-              <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-0.5 px-1 font-mono-tabular">
-                {new Date(msg.created_at).toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </span>
-            </div>
+            </React.Fragment>
           )
         })}
         <div ref={messagesEndRef} />
@@ -2613,12 +2756,23 @@ export default function BuddyChatPage() {
                     </>
                   ) : isBuddyPresentInRoom ? (
                     <span className="text-emerald-300/90">
-                      Connected with {buddyName}{activePeers.length > 0 ? ' • Voice live' : ''}
+                      Connected with {buddyName}
+                      {voiceStatus === 'connected' || activePeers.length > 0
+                        ? ' • Voice connected'
+                        : voiceStatus === 'reconnecting'
+                        ? ' • Reconnecting voice...'
+                        : ' • Connecting voice...'}
                     </span>
                   ) : (
                     <span className="text-amber-300/90">Waiting for {buddyName} to join...</span>
                   )}
                 </p>
+
+                {micErrorReason && (
+                  <p className="text-[11px] font-semibold text-amber-300/90 text-center max-w-xs">
+                    {micErrorReason}
+                  </p>
+                )}
 
                 {/* iPhone / Browser Autoplay Unlock Pill (only when blocked) */}
                 {audioBlocked && (
@@ -2775,7 +2929,7 @@ export default function BuddyChatPage() {
 
       {/* Confirmation Modal to End Session */}
       {showEndConfirm && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
           <div className="w-full max-w-xs bg-surface border border-border rounded-3xl p-5 space-y-3 shadow-2xl text-center animate-in zoom-in-95">
             <h3 className="text-sm font-black text-text-primary">End Live Clock-In?</h3>
             <p className="text-xs text-text-secondary leading-relaxed">
@@ -2786,14 +2940,14 @@ export default function BuddyChatPage() {
               <button
                 type="button"
                 onClick={() => setShowEndConfirm(false)}
-                className="py-2.5 px-3 rounded-xl bg-card border border-border text-xs font-bold text-text-secondary"
+                className="py-2.5 px-3 rounded-xl bg-card border border-border text-xs font-bold text-text-secondary cursor-pointer"
               >
                 Keep Going
               </button>
               <button
                 type="button"
                 onClick={handleConfirmEndSession}
-                className="py-2.5 px-3 rounded-xl bg-[#0E0E0E] dark:bg-[#1E1B16] text-white dark:text-[#F5F1E8] border border-transparent dark:border-white/15 hover:bg-[#262626] dark:hover:bg-[#2A241C] text-xs font-bold transition-colors"
+                className="py-2.5 px-3 rounded-xl bg-[#0E0E0E] dark:bg-[#1E1B16] text-white dark:text-[#F5F1E8] border border-transparent dark:border-white/15 hover:bg-[#262626] dark:hover:bg-[#2A241C] text-xs font-bold transition-colors cursor-pointer"
               >
                 End & Save
               </button>

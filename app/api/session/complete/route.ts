@@ -30,11 +30,29 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    // 1. Absolute Server Mathematical Verification
+    // 1. Exact Active Duration Verification (never count paused time, never exceed wall clock)
     const startTimeMs = new Date(startedAt || Date.now()).getTime()
     const nowMs = Date.now()
     const calculatedElapsed = Math.max(0, Math.floor((nowMs - startTimeMs) / 1000))
-    const finalDuration = Math.max(durationSeconds || 0, calculatedElapsed)
+    const reportedDuration = typeof durationSeconds === 'number' && durationSeconds >= 0 ? Math.floor(durationSeconds) : calculatedElapsed
+    const finalDuration = Math.min(reportedDuration, calculatedElapsed + 5)
+    const resolvedType = type || 'prayer'
+
+    // Void Rule: Prayer sessions under 1 minute (< 60s) are NOT counted
+    if (resolvedType === 'prayer' && finalDuration < 60) {
+      if (sessionId) {
+        try {
+          await (supabase.from('sessions') as any).delete().eq('id', sessionId).eq('user_id', user.id)
+        } catch {}
+      }
+      return NextResponse.json({
+        success: true,
+        voided: true,
+        sessionId: null,
+        durationSeconds: finalDuration,
+        message: 'Prayer sessions under 1 minute are not counted.',
+      })
+    }
 
     // Strict Completion Rule: Only complete if duration meets or exceeds target
     const isComplete = finalDuration >= (targetDurationSeconds || 0) && (targetDurationSeconds || 0) > 0

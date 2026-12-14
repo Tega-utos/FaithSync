@@ -199,9 +199,9 @@ export async function POST(req: NextRequest) {
         room = data
       }
 
-      // Fallback to invite message metadata if live_rooms row wasn't present
+      // Also check invite message metadata so ended cards always override stale room state
       let inviteMeta: any = null
-      if (!room && messageId) {
+      if (messageId) {
         const table = isGroup ? 'group_messages' : 'messages'
         const { data: msg } = await (supabase.from(table) as any)
           .select('meta, created_at, sender_id')
@@ -257,13 +257,12 @@ export async function POST(req: NextRequest) {
     // 3. END: Stamp endedAt, close live_rooms, log accurate session & streak
     // =========================================================================
     if (action === 'end') {
-      const shouldEndForAll = isGroup ? Boolean(endForAll) : endForAll !== false
-
       let inviteStartedAt: string | null = clientStartedAt || null
       let inviteDurationMins = Math.max(1, Number(targetMins) || 15)
       let inviteDiscipline: 'prayer' | 'study' = discipline === 'study' ? 'study' : 'prayer'
       let inviteFocus = focusText || ''
       let inviteMsgRow: any = null
+      let roomHostId: string | null = null
 
       // Look up live_rooms anchor first
       if (liveRoomId) {
@@ -273,6 +272,7 @@ export async function POST(req: NextRequest) {
           .maybeSingle()
 
         if (room) {
+          roomHostId = room.host_id || null
           inviteStartedAt = room.started_at || inviteStartedAt
           inviteDurationMins = Number(room.target_mins) || inviteDurationMins
           inviteDiscipline = room.discipline === 'study' ? 'study' : 'prayer'
@@ -280,37 +280,55 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Look up original clockin_invite message so we can anchor time AND stamp meta.endedAt
+      // Look up original clockin_invite message(s) so we can anchor time AND stamp meta.endedAt on ALL un-ended invites
       const inviteTable = isGroup ? 'group_messages' : 'messages'
-      if (messageId) {
-        const { data: msg } = await (supabase.from(inviteTable) as any)
-          .select('id, meta, message_type, content, sender_id, created_at')
-          .eq('id', messageId)
-          .maybeSingle()
-        if (msg) inviteMsgRow = msg
-      } else if (isGroup && groupId) {
-        const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString()
+      const twelveHoursAgo = new Date(nowMs - 12 * 60 * 60 * 1000).toISOString()
+      let allUnendedInvites: any[] = []
+
+      if (isGroup && groupId) {
         const { data: recentInvites } = await (supabase.from('group_messages') as any)
           .select('id, meta, message_type, content, sender_id, created_at')
           .eq('group_id', groupId)
           .eq('message_type', 'clockin_invite')
-          .gte('created_at', twoHoursAgo)
+          .gte('created_at', twelveHoursAgo)
           .order('created_at', { ascending: false })
-          .limit(3)
-        inviteMsgRow = (recentInvites || []).find((m: any) => !m.meta?.endedAt) || null
+          .limit(10)
+        allUnendedInvites = (recentInvites || []).filter((m: any) => !m.meta?.endedAt)
       } else if (recipientId) {
-        const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString()
         const { data: recentInvites } = await (supabase.from('messages') as any)
           .select('id, meta, message_type, content, sender_id, created_at')
           .or(
             `and(sender_id.eq.${user.id},recipient_id.eq.${recipientId}),and(sender_id.eq.${recipientId},recipient_id.eq.${user.id})`
           )
           .eq('message_type', 'clockin_invite')
-          .gte('created_at', twoHoursAgo)
+          .gte('created_at', twelveHoursAgo)
           .order('created_at', { ascending: false })
-          .limit(3)
-        inviteMsgRow = (recentInvites || []).find((m: any) => !m.meta?.endedAt) || null
+          .limit(10)
+        allUnendedInvites = (recentInvites || []).filter((m: any) => !m.meta?.endedAt)
       }
+
+      if (messageId) {
+        inviteMsgRow = allUnendedInvites.find((m: any) => m.id === messageId) || null
+        if (!inviteMsgRow) {
+          const { data: msg } = await (supabase.from(inviteTable) as any)
+            .select('id, meta, message_type, content, sender_id, created_at')
+            .eq('id', messageId)
+            .maybeSingle()
+          if (msg) {
+            inviteMsgRow = msg
+            if (!msg.meta?.endedAt) allUnendedInvites.unshift(msg)
+          }
+        }
+      } else {
+        inviteMsgRow = allUnendedInvites[0] || null
+      }
+
+      // If the host/creator ends the clock-in, it ALWAYS ends for everyone immediately
+      const isHostEnding = Boolean(
+        (inviteMsgRow?.sender_id && inviteMsgRow.sender_id === user.id) ||
+        (roomHostId && roomHostId === user.id)
+      )
+      const shouldEndForAll = isHostEnding || (isGroup ? Boolean(endForAll) : endForAll !== false)
 
       if (inviteMsgRow?.meta) {
         inviteStartedAt =
@@ -339,14 +357,35 @@ export async function POST(req: NextRequest) {
       const actualDurationSeconds = Math.min(targetDurationSeconds, Math.max(0, rawElapsedSecs))
       const actualDurationMinutes = Math.floor(actualDurationSeconds / 60)
       const isComplete = actualDurationSeconds >= targetDurationSeconds
+      // Void Rule: Prayer sessions under 1 minute (< 60s) are not counted
+      const isVoidPrayer = inviteDiscipline === 'prayer' && actualDurationSeconds < 60
+      const isCountableSession = !isVoidPrayer && actualDurationSeconds >= 5
 
       // Close live_rooms & stamp meta.endedAt on invite card when ending for all
       if (shouldEndForAll) {
         if (liveRoomId) {
           try {
-            await (supabase.from('live_rooms') as any)
+            const { data: updatedRooms } = await (supabase.from('live_rooms') as any)
               .update({ is_active: false, ended_at: nowISO })
               .eq('room_id', liveRoomId)
+              .select('id')
+            // If no live_rooms row existed yet, upsert a closed marker so sync/dashboard always know it ended
+            if (!updatedRooms || updatedRooms.length === 0) {
+              await (supabase.from('live_rooms') as any)
+                .upsert(
+                  {
+                    room_id: liveRoomId,
+                    host_id: user.id,
+                    group_id: isGroup ? groupId : null,
+                    discipline: inviteDiscipline,
+                    target_mins: inviteDurationMins,
+                    started_at: new Date(startMs).toISOString(),
+                    ended_at: nowISO,
+                    is_active: false,
+                  },
+                  { onConflict: 'room_id' }
+                )
+            }
           } catch (roomCloseErr) {
             console.warn('live_rooms close note:', roomCloseErr)
           }
@@ -359,28 +398,30 @@ export async function POST(req: NextRequest) {
           } catch {}
         }
 
-        if (inviteMsgRow?.id) {
-          try {
-            const nextMeta = {
-              ...(inviteMsgRow.meta || {}),
-              endedAt: nowISO,
-              actualDurationMinutes,
-            }
-            await (supabase.from(inviteTable) as any)
-              .update({ meta: nextMeta })
-              .eq('id', inviteMsgRow.id)
-          } catch (stampErr) {
-            console.warn('Stamp endedAt on invite card note:', stampErr)
-          }
+        // Stamp meta.endedAt on ALL un-ended clockin_invite cards in this chat so zero stale LIVE cards remain
+        if (allUnendedInvites.length > 0) {
+          await Promise.allSettled(
+            allUnendedInvites.map((inv: any) =>
+              (supabase.from(inviteTable) as any)
+                .update({
+                  meta: {
+                    ...(inv.meta || {}),
+                    endedAt: nowISO,
+                    actualDurationMinutes,
+                  },
+                })
+                .eq('id', inv.id)
+            )
+          )
         }
       }
 
-      // Log session to public.sessions ONLY for Solo / 1-on-1 Buddy clock-ins
+      // Log session to public.sessions ONLY for Solo / 1-on-1 Buddy clock-ins (and NOT void <1m prayer)
       // (Group clock-ins are bonus fellowship only and do not alter personal daily targets or streaks)
       let loggedSession: any = null
       let updatedStreak = 0
 
-      if (!isGroup && actualDurationSeconds >= 5) {
+      if (!isGroup && isCountableSession) {
         const { data: inserted, error: logErr } = await (supabase.from('sessions') as any)
           .insert({
             user_id: user.id,
@@ -437,22 +478,28 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Persist a system summary message into the proper chat table when ending for all
+      // Persist a system end marker into the proper chat table ALWAYS when ending for all
+      // (guarantees ended state persists even if UPDATE RLS on messages/group_messages is restricted, including <1m void prayers)
       const displayMins = Math.max(1, Math.round(actualDurationSeconds / 60))
       const disciplineLabel = inviteDiscipline === 'prayer' ? 'Prayer' : 'Scripture Study'
 
-      if (shouldEndForAll && actualDurationSeconds >= 5) {
+      if (shouldEndForAll) {
         if (isGroup && groupId) {
           try {
             await (supabase.from('group_messages') as any).insert({
               group_id: groupId,
               sender_id: user.id,
-              content: `Group fellowship ended: ${displayMins}m of ${disciplineLabel} together.`,
+              content: isVoidPrayer
+                ? 'Group prayer session ended (under 1 min — not counted).'
+                : `Group fellowship ended: ${displayMins}m of ${disciplineLabel} together.`,
               message_type: 'system',
               meta: {
-                actualDurationMinutes: displayMins,
+                sessionEnded: true,
+                endedAt: nowISO,
+                voided: isVoidPrayer,
+                actualDurationMinutes: isVoidPrayer ? 0 : displayMins,
                 discipline: inviteDiscipline,
-                isComplete,
+                isComplete: isVoidPrayer ? false : isComplete,
               },
             })
           } catch (sysErr) {
@@ -465,12 +512,17 @@ export async function POST(req: NextRequest) {
               chat_id: resolved.data?.chatId || null,
               sender_id: user.id,
               recipient_id: recipientId,
-              content: `Session ended: Logged ${displayMins}m of ${disciplineLabel}. Credited to daily targets! ✓`,
+              content: isVoidPrayer
+                ? 'Prayer session ended (under 1 min — not counted).'
+                : `Session ended: Logged ${displayMins}m of ${disciplineLabel}. Credited to daily targets! ✓`,
               message_type: 'system',
               meta: {
-                actualDurationMinutes: displayMins,
+                sessionEnded: true,
+                endedAt: nowISO,
+                voided: isVoidPrayer,
+                actualDurationMinutes: isVoidPrayer ? 0 : displayMins,
                 discipline: inviteDiscipline,
-                isComplete,
+                isComplete: isVoidPrayer ? false : isComplete,
                 sessionId: loggedSession?.id,
               },
             })
@@ -480,8 +532,8 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Dispatch completion notifications when ending for all
-      if (shouldEndForAll && actualDurationSeconds >= 5) {
+      // Dispatch completion notifications when ending for all (skip if prayer was voided <1m)
+      if (shouldEndForAll && isCountableSession) {
         try {
           const senderName = await resolveSenderDisplayName(supabase, user)
           const { dispatchServerNotification } = await import('@/lib/notifications/pushDispatcher')
@@ -533,11 +585,12 @@ export async function POST(req: NextRequest) {
 
       return NextResponse.json({
         success: true,
+        voided: isVoidPrayer,
         sessionId: loggedSession?.id || null,
-        durationMinutes: actualDurationMinutes,
+        durationMinutes: isVoidPrayer ? 0 : actualDurationMinutes,
         durationSeconds: actualDurationSeconds,
         discipline: inviteDiscipline,
-        isComplete,
+        isComplete: isVoidPrayer ? false : isComplete,
         streakCount: updatedStreak,
         endedAt: shouldEndForAll ? nowISO : null,
       })

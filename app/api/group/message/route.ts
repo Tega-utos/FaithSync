@@ -91,6 +91,34 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
+    // Daily anti-spam limit: max 3 Buddy/Group clock-ins per day
+    if (messageType === 'clockin_invite') {
+      const todayStart = new Date()
+      todayStart.setHours(0, 0, 0, 0)
+      const todayISO = todayStart.toISOString()
+
+      const [buddyClockInsRes, groupClockInsRes] = await Promise.all([
+        (supabase.from('messages') as any)
+          .select('id', { count: 'exact', head: true })
+          .eq('sender_id', user.id)
+          .eq('message_type', 'clockin_invite')
+          .gte('created_at', todayISO),
+        (supabase.from('group_messages') as any)
+          .select('id', { count: 'exact', head: true })
+          .eq('sender_id', user.id)
+          .eq('message_type', 'clockin_invite')
+          .gte('created_at', todayISO),
+      ])
+
+      const totalToday = (buddyClockInsRes?.count || 0) + (groupClockInsRes?.count || 0)
+      if (totalToday >= 3) {
+        return NextResponse.json(
+          { error: 'Daily clock-in limit reached (3/3 today). You can start another Buddy or Group clock-in tomorrow.' },
+          { status: 429 }
+        )
+      }
+    }
+
     const { data: newMsg, error: msgError } = await (supabase
       .from('group_messages') as any)
       .insert({

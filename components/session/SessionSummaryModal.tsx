@@ -165,6 +165,8 @@ export function SessionSummaryModal({
   const durationMins = Math.floor(sessionData.secondsElapsed / 60)
   const durationSecs = sessionData.secondsElapsed % 60
   const durationFormatted = `${durationMins}m ${durationSecs}s`
+  const isVoidPrayerSession =
+    sessionData.discipline === 'prayer' && sessionData.secondsElapsed < 60
 
   const isPrayerComplete = todayPrayerMins >= prayerTarget
   const isStudyComplete = todayStudyMins >= studyTarget
@@ -214,6 +216,18 @@ export function SessionSummaryModal({
         return
       }
 
+      // Void Rule: Prayer sessions under 1 minute are not counted
+      if (isVoidPrayerSession) {
+        if (sessionData.sessionId) {
+          try {
+            await supabase.from('sessions').delete().eq('id', sessionData.sessionId).eq('user_id', user.id)
+          } catch {}
+        }
+        setSaving(false)
+        onClose()
+        return
+      }
+
       let sessionRecord: any = null
 
       if (sessionData.sessionId) {
@@ -233,6 +247,10 @@ export function SessionSummaryModal({
       }
 
       if (!sessionRecord) {
+        const actualIsComplete =
+          sessionData.targetSeconds > 0 &&
+          sessionData.secondsElapsed >= sessionData.targetSeconds
+
         const { data: inserted, error: sessionErr } = await supabase
           .from('sessions')
           .insert({
@@ -240,7 +258,7 @@ export function SessionSummaryModal({
             type: sessionData.discipline,
             duration_seconds: sessionData.secondsElapsed,
             target_duration_seconds: sessionData.targetSeconds,
-            is_complete: true,
+            is_complete: actualIsComplete,
             reflection: reflection.trim() || null,
             verse_reference: sessionData.verseReference || null,
             focus_type: sessionData.focusType || 'quick',
@@ -405,6 +423,18 @@ export function SessionSummaryModal({
           <h2 className="text-lg font-extrabold text-text-primary tracking-tight">Session Summary</h2>
           <p className="text-xs text-text-secondary">Good job showing up in the presence of God today.</p>
         </div>
+
+        {isVoidPrayerSession && (
+          <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs flex items-start gap-2.5">
+            <WarningCircle size={18} weight="fill" className="shrink-0 mt-0.5 text-amber-500" />
+            <div>
+              <p className="font-extrabold">Session Not Counted (Under 1 Minute)</p>
+              <p className="text-[11px] opacity-90 mt-0.5 leading-snug">
+                Prayer sessions shorter than 1 minute are void and will not be logged to your daily targets or streak.
+              </p>
+            </div>
+          </div>
+        )}
 
         {error && (
           <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs flex items-center gap-2">

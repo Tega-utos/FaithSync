@@ -68,6 +68,22 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // Daily anti-spam limit: max 2 nudges per day per user
+    const todayStart = new Date()
+    todayStart.setHours(0, 0, 0, 0)
+    const { count: nudgesToday } = await (supabase.from('messages') as any)
+      .select('id', { count: 'exact', head: true })
+      .eq('sender_id', user.id)
+      .eq('message_type', 'nudge')
+      .gte('created_at', todayStart.toISOString())
+
+    if ((nudgesToday || 0) >= 2) {
+      return NextResponse.json(
+        { error: 'Daily nudge limit reached (2/2 today). You can send more nudges tomorrow.' },
+        { status: 429 }
+      )
+    }
+
     // 2. Resolve sender display name & optional comment/scripture (no forced default verse)
     const senderName = await resolveSenderDisplayName(supabase, user)
     const cleanRef = typeof verseReference === 'string' && verseReference.trim() ? verseReference.trim() : undefined

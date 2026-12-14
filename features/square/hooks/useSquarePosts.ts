@@ -238,7 +238,7 @@ export async function fetchSquarePosts(): Promise<SquarePostItem[]> {
     return {
       id: p.id,
       user_id: isAnon ? '' : p.user_id,
-      author_id: p.user_id,
+      author_id: isAnon ? (isSelf ? p.user_id : '') : p.user_id,
       content: p.content || '',
       verse_reference: p.verse_reference,
       scripture_reference: p.scripture_reference || p.verse_reference,

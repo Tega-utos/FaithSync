@@ -34,6 +34,7 @@ import {
   Sun,
   Lightbulb,
   ShieldCheck,
+  Bell,
 } from '@phosphor-icons/react'
 import { createClient } from '@/lib/supabase/client'
 import { isSuperAdmin } from '@/lib/admin/adminAuth'
@@ -41,6 +42,7 @@ import { calculateUserStreak } from '@/lib/utils/streak'
 import { ScripturePicker, ScriptureSelection } from '@/components/scripture/ScripturePicker'
 import { ScriptureText } from '@/components/scripture/ScriptureText'
 import { SquareCommentDrawer } from '@/components/square/SquareCommentDrawer'
+import { NotificationDropdown } from '@/components/notifications/NotificationDropdown'
 
 function extractMinsFromContent(content: string): { prayerMins: number; studyMins: number } {
   let prayerMins = 0
@@ -143,6 +145,8 @@ function SquarePageContent() {
   const [currentUser, setCurrentUser] = useState<any>(null)
   const [userProfile, setUserProfile] = useState<any>(null)
   const [connectionMap, setConnectionMap] = useState<Record<string, UserConnectionInfo>>({})
+  const [isSquareNotifsOpen, setIsSquareNotifsOpen] = useState(false)
+  const [squareUnreadCount, setSquareUnreadCount] = useState(0)
 
   // Compose Modal State
   const [isComposeOpen, setIsComposeOpen] = useState(false)
@@ -663,7 +667,7 @@ function SquarePageContent() {
 
   return (
     <div className="command-center-container px-4 sm:px-6 pt-3 pb-20 space-y-4">
-      {/* Top Header / Back Navigation */}
+      {/* Top Header / Back Navigation + Square Notification Bell */}
       <div className="flex items-center justify-between pb-1 border-b border-border/60">
         <Link
           href="/sync"
@@ -672,6 +676,31 @@ function SquarePageContent() {
           <CaretLeft size={16} weight="bold" className="text-[#FBBF24] group-hover:-translate-x-0.5 transition-transform" />
           <span>Back to SynC</span>
         </Link>
+
+        {/* Community Square Dedicated Notification Bell */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => setIsSquareNotifsOpen((prev) => !prev)}
+            className="relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-card border border-border text-xs font-bold text-text-primary hover:border-[#FBBF24] transition-all shadow-2xs active:scale-95 cursor-pointer"
+            aria-label="Toggle Community Square notifications"
+          >
+            <Bell size={16} weight={squareUnreadCount > 0 ? 'fill' : 'bold'} className={squareUnreadCount > 0 ? 'text-[#FBBF24]' : 'text-text-secondary'} />
+            <span className="hidden xs:inline">Square Alerts</span>
+            {squareUnreadCount > 0 && (
+              <span className="min-w-4 h-4 px-1 bg-[#EA2C26] text-white text-[9px] font-black rounded-full flex items-center justify-center shadow-xs">
+                {squareUnreadCount > 9 ? '9+' : squareUnreadCount}
+              </span>
+            )}
+          </button>
+
+          <NotificationDropdown
+            scope="square"
+            isOpen={isSquareNotifsOpen}
+            onClose={() => setIsSquareNotifsOpen(false)}
+            onUnreadCountChange={setSquareUnreadCount}
+          />
+        </div>
       </div>
 
       {/* Hero Section */}
@@ -794,7 +823,7 @@ function SquarePageContent() {
               day: 'numeric',
             })
 
-            const targetAuthorId = post.author_id || post.user_id || ''
+            const targetAuthorId = post.is_anonymous ? '' : (post.author_id || post.user_id || '')
             const isAuthorSelf = Boolean(
               currentUser &&
               ((post.author_id && post.author_id === currentUser.id) ||
@@ -802,11 +831,11 @@ function SquarePageContent() {
             )
             const canConnect = !post.is_anonymous && !isRecord && Boolean(currentUser) && !isAuthorSelf
 
-            const existingConn = targetAuthorId ? connectionMap[targetAuthorId] : undefined
-            const isPending = existingConn?.status === 'pending' || Boolean(requestedPostIds[post.id])
-            const isAccepted = existingConn?.status === 'accepted'
-            const isPermanentBuddy = isAccepted && existingConn?.connectionType !== 'square'
-            const isSquareFellowship = isAccepted && existingConn?.connectionType === 'square'
+            const existingConn = !post.is_anonymous && targetAuthorId ? connectionMap[targetAuthorId] : undefined
+            const isPending = !post.is_anonymous && (existingConn?.status === 'pending' || Boolean(requestedPostIds[post.id]))
+            const isAccepted = !post.is_anonymous && existingConn?.status === 'accepted'
+            const isPermanentBuddy = !post.is_anonymous && isAccepted && existingConn?.connectionType !== 'square'
+            const isSquareFellowship = !post.is_anonymous && isAccepted && existingConn?.connectionType === 'square'
 
             const handleTriggerConnect = () => {
               setConnectModalPost(post)

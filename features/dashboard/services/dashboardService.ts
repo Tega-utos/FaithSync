@@ -137,7 +137,7 @@ export async function fetchDashboardData(forceFresh = false): Promise<DashboardD
         if (s.target_duration_seconds) {
           dailyMinutesMap[dStr].prayerTargetSecs = Math.max(dailyMinutesMap[dStr].prayerTargetSecs, s.target_duration_seconds)
         }
-        if (s.is_complete || (s.duration_seconds > 0 && s.duration_seconds >= (s.target_duration_seconds || 0))) {
+        if (s.duration_seconds > 0 && s.target_duration_seconds > 0 && s.duration_seconds >= s.target_duration_seconds) {
           dailyMinutesMap[dStr].hasPrayerComplete = true
         }
       }
@@ -146,7 +146,7 @@ export async function fetchDashboardData(forceFresh = false): Promise<DashboardD
         if (s.target_duration_seconds) {
           dailyMinutesMap[dStr].studyTargetSecs = Math.max(dailyMinutesMap[dStr].studyTargetSecs, s.target_duration_seconds)
         }
-        if (s.is_complete || (s.duration_seconds > 0 && s.duration_seconds >= (s.target_duration_seconds || 0))) {
+        if (s.duration_seconds > 0 && s.target_duration_seconds > 0 && s.duration_seconds >= s.target_duration_seconds) {
           dailyMinutesMap[dStr].hasStudyComplete = true
         }
       }
@@ -158,38 +158,27 @@ export async function fetchDashboardData(forceFresh = false): Promise<DashboardD
   const todayData = dailyMinutesMap[todayKey]
   const isDateLockedCompleted = Boolean(prefs.completed_dates?.[todayKey])
 
-  let todayPrayerSecs = todayData?.prayerSecs || 0
-  let todayStudySecs = todayData?.studySecs || 0
+  // Strict cumulative accounting: 30 minutes = 1,800 real cumulative seconds (no artificial inflation)
+  const todayPrayerSecs = todayData?.prayerSecs || 0
+  const todayStudySecs = todayData?.studySecs || 0
 
-  let prayerMinutes = Math.floor(todayPrayerSecs / 60)
-  if (todayPrayerSecs >= 30 && prayerMinutes === 0) prayerMinutes = 1
-  let studyMinutes = Math.floor(todayStudySecs / 60)
-  if (todayStudySecs >= 30 && studyMinutes === 0) studyMinutes = 1
+  const prayerMinutes = Math.floor(todayPrayerSecs / 60)
+  const studyMinutes = Math.floor(todayStudySecs / 60)
 
   const todayMetrics = {
     prayerMins: prayerMinutes,
     studyMins: studyMinutes,
     recordedPrayerTarget: todayData?.prayerTargetSecs ? Math.round(todayData.prayerTargetSecs / 60) : undefined,
     recordedStudyTarget: todayData?.studyTargetSecs ? Math.round(todayData.studyTargetSecs / 60) : undefined,
-    hasCompletedPrayerSession: todayData?.hasPrayerComplete || isDateLockedCompleted,
-    hasCompletedStudySession: todayData?.hasStudyComplete || isDateLockedCompleted,
+    hasCompletedPrayerSession: prayerMinutes >= prayerTarget,
+    hasCompletedStudySession: studyMinutes >= studyTarget,
   }
 
   const todayTarget = getTargetsForDate(todayKey, prefs, prayerTarget, studyTarget, todayMetrics)
 
-  // If marked complete on session or target history, honor the full completion
-  if (todayData?.hasPrayerComplete || isDateLockedCompleted) {
-    prayerMinutes = Math.max(prayerMinutes, todayTarget.prayerTarget)
-  }
-  if (todayData?.hasStudyComplete || isDateLockedCompleted) {
-    studyMinutes = Math.max(studyMinutes, todayTarget.studyTarget)
-  }
-
   const isTodayComplete =
-    isDateLockedCompleted ||
-    Boolean(todayData?.hasPrayerComplete && todayData?.hasStudyComplete) ||
-    (prayerMinutes >= todayTarget.prayerTarget && studyMinutes >= todayTarget.studyTarget) ||
-    (prayerMinutes > 0 && studyMinutes > 0 && todayPrayerSecs >= (todayTarget.prayerTarget * 60 - 45) && todayStudySecs >= (todayTarget.studyTarget * 60 - 45))
+    prayerMinutes >= todayTarget.prayerTarget &&
+    studyMinutes >= todayTarget.studyTarget
 
   let streakDays = isTodayComplete ? 1 : 0
 
@@ -329,17 +318,17 @@ export async function fetchDashboardData(forceFresh = false): Promise<DashboardD
       partnerIds.length > 0
         ? supabase
             .from('sessions')
-            .select('user_id, type, duration_seconds, is_complete, started_at')
+            .select('user_id, type, duration_seconds, is_complete, started_at, ended_at')
             .in('user_id', partnerIds)
             .gte('started_at', startOfToday.toISOString())
         : Promise.resolve({ data: [] }),
       partnerIds.length > 0
-        ? supabase
-            .from('messages')
-            .select('sender_id, message_type, meta, created_at')
-            .in('sender_id', partnerIds)
-            .eq('message_type', 'clockin_invite')
+        ? (supabase.from('messages') as any)
+            .select('sender_id, recipient_id, message_type, content, meta, created_at')
+            .or(`sender_id.eq.${user.id},recipient_id.eq.${user.id}`)
+            .in('message_type', ['clockin_invite', 'system'])
             .gte('created_at', twoHoursAgo)
+            .order('created_at', { ascending: true })
         : Promise.resolve({ data: [] }),
     ])
 
@@ -361,25 +350,54 @@ export async function fetchDashboardData(forceFresh = false): Promise<DashboardD
     const liveBuddiesMap = new Map<string, { discipline: 'prayer' | 'study'; focusText?: string }>()
 
     ;(buddySessionsRes.data || []).forEach((s: any) => {
-      if (s.is_complete === false && s.started_at && new Date(s.started_at).getTime() > Date.now() - 2 * 60 * 60 * 1000) {
+      if (
+        s.is_complete === false &&
+        !s.ended_at &&
+        s.started_at &&
+        new Date(s.started_at).getTime() > Date.now() - 2 * 60 * 60 * 1000
+      ) {
         liveBuddiesMap.set(s.user_id, {
           discipline: s.type === 'study' ? 'study' : 'prayer',
         })
       }
     })
 
+    // Track the latest "session ended" system marker per buddy pair
+    const latestEndedMsByPartner = new Map<string, number>()
     ;(liveMessagesRes.data || []).forEach((m: any) => {
-      if (m.meta) {
-        const startMs = m.meta.startedAt
-          ? new Date(m.meta.startedAt).getTime()
-          : new Date(m.created_at).getTime()
-        const durationMins = Number(m.meta.durationMins) || 15
-        if (Date.now() < startMs + durationMins * 60 * 1000) {
-          liveBuddiesMap.set(m.sender_id, {
-            discipline: m.meta.discipline === 'study' ? 'study' : 'prayer',
-            focusText: m.meta.focusText,
-          })
-        }
+      if (m.message_type !== 'system') return
+      const isEndMarker =
+        Boolean(m.meta?.sessionEnded || m.meta?.endedAt) ||
+        String(m.content || '').toLowerCase().includes('ended')
+      if (!isEndMarker) return
+      const otherId = m.sender_id === user.id ? m.recipient_id : m.sender_id
+      const ts = new Date(m.created_at).getTime()
+      if (otherId && ts > (latestEndedMsByPartner.get(otherId) || 0)) {
+        latestEndedMsByPartner.set(otherId, ts)
+      }
+    })
+
+    ;(liveMessagesRes.data || []).forEach((m: any) => {
+      if (m.message_type !== 'clockin_invite' || !m.meta) return
+      if (m.meta.endedAt) return
+      const otherId = m.sender_id === user.id ? m.recipient_id : m.sender_id
+      if (!otherId || !partnerIds.includes(otherId)) return
+      const createdMs = new Date(m.created_at).getTime()
+      const endedMarkerMs = latestEndedMsByPartner.get(otherId) || 0
+      if (endedMarkerMs >= createdMs) return
+
+      const startMs = m.meta.scheduledAt
+        ? new Date(m.meta.scheduledAt).getTime()
+        : m.meta.startedAt
+        ? new Date(m.meta.startedAt).getTime()
+        : createdMs
+      const durationMins = Number(m.meta.durationMins) || 15
+      const now = Date.now()
+      if (now >= startMs && now < startMs + durationMins * 60 * 1000) {
+        liveBuddiesMap.set(otherId, {
+          discipline: m.meta.discipline === 'study' ? 'study' : 'prayer',
+          focusText: m.meta.focusText,
+        })
       }
     })
 

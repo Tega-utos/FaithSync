@@ -7,12 +7,15 @@ export interface BibleVersion {
 }
 
 export const BIBLE_VERSIONS: BibleVersion[] = [
-  { id: 'web', label: 'World English Bible', shortName: 'WEB' },
+  { id: 'niv', label: 'New International Version', shortName: 'NIV' },
+  { id: 'nlt', label: 'New Living Translation', shortName: 'NLT' },
+  { id: 'nkjv', label: 'New King James Version', shortName: 'NKJV' },
+  { id: 'esv', label: 'English Standard Version', shortName: 'ESV' },
+  { id: 'amp', label: 'Amplified Bible', shortName: 'AMP' },
+  { id: 'msg', label: 'The Message', shortName: 'MSG' },
+  { id: 'bsb', label: 'Berean Standard Bible', shortName: 'BSB' },
   { id: 'kjv', label: 'King James Version', shortName: 'KJV' },
-  { id: 'asv', label: 'American Standard Version', shortName: 'ASV' },
-  { id: 'bbe', label: 'Bible in Basic English', shortName: 'BBE' },
-  { id: 'ylt', label: "Young's Literal Translation", shortName: 'YLT' },
-  { id: 'darby', label: 'Darby Translation', shortName: 'DARBY' },
+  { id: 'web', label: 'World English Bible', shortName: 'WEB' },
 ]
 
 export interface ScriptureVerseResult {
@@ -72,16 +75,30 @@ export async function getVerse(
     }
   } catch {}
 
-  // Fetch from Bible API
-  const res = await fetch(
-    `${PROVIDER_BASE}/${encodeURIComponent(cleanRef)}?translation=${encodeURIComponent(versionId)}`
-  )
+  // Fetch from server Bible proxy (supports NIV, NLT, NKJV, ESV, AMP, MSG, BSB, KJV, WEB)
+  let data: any = null
+  try {
+    const proxyRes = await fetch(
+      `/api/bible?ref=${encodeURIComponent(cleanRef)}&translation=${encodeURIComponent(versionId)}`
+    )
+    if (proxyRes.ok) {
+      data = await proxyRes.json()
+    }
+  } catch {}
 
-  if (!res.ok) {
-    throw new Error(`Failed to fetch scripture: "${cleanRef}" (${versionId.toUpperCase()})`)
+  if (!data || !data.text) {
+    const fallbackVer = ['web', 'kjv', 'asv', 'bbe', 'ylt', 'darby'].includes(versionId.toLowerCase())
+      ? versionId
+      : 'web'
+    const res = await fetch(
+      `${PROVIDER_BASE}/${encodeURIComponent(cleanRef)}?translation=${encodeURIComponent(fallbackVer)}`
+    )
+    if (!res.ok) {
+      throw new Error(`Failed to fetch scripture: "${cleanRef}" (${versionId.toUpperCase()})`)
+    }
+    data = await res.json()
   }
 
-  const data = await res.json()
   const cleanText = (data.text || '').trim()
 
   const result: ScriptureVerseResult = {
@@ -128,20 +145,43 @@ export async function getChapter(
     return memoryCache.get(key)
   }
 
-  const ref = `${cleanBook} ${chapter}`
-  const res = await fetch(
-    `${PROVIDER_BASE}/${encodeURIComponent(ref)}?translation=${encodeURIComponent(versionId)}`
-  )
+  // Primary: server Bible proxy (supports NIV, NLT, NKJV, ESV, AMP, MSG, BSB, KJV, WEB)
+  let verses: { verse: number; text: string }[] = []
+  try {
+    const proxyRes = await fetch(
+      `/api/bible?book=${encodeURIComponent(cleanBook)}&chapter=${chapter}&translation=${encodeURIComponent(versionId)}`
+    )
+    if (proxyRes.ok) {
+      const proxyData = await proxyRes.json()
+      if (Array.isArray(proxyData?.verses) && proxyData.verses.length > 0) {
+        verses = proxyData.verses.map((v: any) => ({
+          verse: Number(v.verse),
+          text: (v.text || '').trim(),
+        }))
+      }
+    }
+  } catch {}
 
-  if (!res.ok) {
-    throw new Error(`Failed to fetch chapter ${ref} (${versionId.toUpperCase()})`)
+  // Fallback: bible-api.com
+  if (verses.length === 0) {
+    const ref = `${cleanBook} ${chapter}`
+    const fallbackVer = ['web', 'kjv', 'asv', 'bbe', 'ylt', 'darby'].includes(versionId.toLowerCase())
+      ? versionId
+      : 'web'
+    const res = await fetch(
+      `${PROVIDER_BASE}/${encodeURIComponent(ref)}?translation=${encodeURIComponent(fallbackVer)}`
+    )
+
+    if (!res.ok) {
+      throw new Error(`Failed to fetch chapter ${ref} (${versionId.toUpperCase()})`)
+    }
+
+    const data = await res.json()
+    verses = (data.verses || []).map((v: any) => ({
+      verse: v.verse,
+      text: (v.text || '').trim(),
+    }))
   }
-
-  const data = await res.json()
-  const verses = (data.verses || []).map((v: any) => ({
-    verse: v.verse,
-    text: (v.text || '').trim(),
-  }))
 
   const result: ScriptureChapterResult = {
     book: cleanBook,

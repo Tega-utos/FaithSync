@@ -356,14 +356,16 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
         : Promise.resolve({ data: [] }),
       supabase
         .from('sessions')
-        .select('id, user_id, type, started_at')
+        .select('id, user_id, type, started_at, ended_at')
         .eq('is_complete', false)
+        .is('ended_at', null)
         .gte('started_at', twoHoursAgo),
-      supabase
-        .from('messages')
+      (supabase.from('messages') as any)
         .select('id, sender_id, recipient_id, content, message_type, meta, created_at')
-        .eq('message_type', 'clockin_invite')
-        .gte('created_at', twoHoursAgo),
+        .or(`sender_id.eq.${currentUserId},recipient_id.eq.${currentUserId}`)
+        .in('message_type', ['clockin_invite', 'system'])
+        .gte('created_at', twoHoursAgo)
+        .order('created_at', { ascending: true }),
       (supabase.from('messages') as any)
         .select('id, sender_id, recipient_id, content, message_type, meta, created_at')
         .or(`sender_id.eq.${currentUserId},recipient_id.eq.${currentUserId}`)
@@ -442,7 +444,7 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
 
     if (sessionsRes.data) {
       sessionsRes.data.forEach((s: any) => {
-        if (s.user_id) {
+        if (s.user_id && !s.ended_at) {
           liveUsersMap.set(s.user_id, {
             discipline: s.type === 'study' ? 'study' : 'prayer',
             startedAt: s.started_at,
@@ -454,23 +456,41 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
 
     if (messagesRes.data) {
       const now = Date.now()
+      const latestEndedByPartner = new Map<string, number>()
       messagesRes.data.forEach((m: any) => {
-        if (m.meta) {
-          if (m.meta.endedAt) return
-          const startMs = m.meta.startedAt
-            ? new Date(m.meta.startedAt).getTime()
-            : new Date(m.created_at).getTime()
-          const durationMins = Number(m.meta.durationMins) || 15
-          if (now >= startMs && now < startMs + durationMins * 60 * 1000) {
-            if (m.sender_id) {
-              liveUsersMap.set(m.sender_id, {
-                discipline: m.meta.discipline === 'study' ? 'study' : 'prayer',
-                focusText: m.meta.focusText,
-                startedAt: m.meta.startedAt || m.created_at,
-                durationMins,
-              })
-            }
-          }
+        if (m.message_type !== 'system') return
+        const isEndMarker =
+          Boolean(m.meta?.sessionEnded || m.meta?.endedAt) ||
+          String(m.content || '').toLowerCase().includes('ended')
+        if (!isEndMarker) return
+        const otherId = m.sender_id === currentUserId ? m.recipient_id : m.sender_id
+        const ts = new Date(m.created_at).getTime()
+        if (otherId && ts > (latestEndedByPartner.get(otherId) || 0)) {
+          latestEndedByPartner.set(otherId, ts)
+        }
+      })
+
+      messagesRes.data.forEach((m: any) => {
+        if (m.message_type !== 'clockin_invite' || !m.meta) return
+        if (m.meta.endedAt) return
+        const partnerId = m.sender_id === currentUserId ? m.recipient_id : m.sender_id
+        if (!partnerId) return
+        const createdMs = new Date(m.created_at).getTime()
+        if ((latestEndedByPartner.get(partnerId) || 0) >= createdMs) return
+
+        const startMs = m.meta.scheduledAt
+          ? new Date(m.meta.scheduledAt).getTime()
+          : m.meta.startedAt
+          ? new Date(m.meta.startedAt).getTime()
+          : createdMs
+        const durationMins = Number(m.meta.durationMins) || 15
+        if (now >= startMs && now < startMs + durationMins * 60 * 1000) {
+          liveUsersMap.set(partnerId, {
+            discipline: m.meta.discipline === 'study' ? 'study' : 'prayer',
+            focusText: m.meta.focusText,
+            startedAt: m.meta.startedAt || m.created_at,
+            durationMins,
+          })
         }
       })
     }

@@ -217,6 +217,8 @@ export default function GroupChatPage() {
     isSpeakerMuted,
     isSelfSpeaking,
     hasMicPermission,
+    micErrorReason,
+    voiceStatus,
     activePeers,
     speakingPeers,
     audioBlocked,
@@ -228,6 +230,7 @@ export default function GroupChatPage() {
     userId: currentUser?.id || null,
     userName: currentUser?.user_metadata?.full_name || 'Member',
     isEnabled: isLiveOverlayOpen,
+    startUnmuted: true,
     onSpeakingChange: (isSpeaking) => {
       const anyPeerSpeaking = Object.values(speakingPeers).some(Boolean)
       ambientSound.duck(isSpeaking || anyPeerSpeaking)
@@ -854,9 +857,17 @@ export default function GroupChatPage() {
   // Find latest active live cohort invite (respecting meta.endedAt)
   const latestLiveSession = [...messages].reverse().find((m) => {
     if (m.message_type !== 'clockin_invite' || !m.meta) return false
+    const createdMs = new Date(m.created_at).getTime()
+    const newerEnd = messages.find(
+      (other) =>
+        other.message_type === 'system' &&
+        new Date(other.created_at).getTime() >= createdMs &&
+        (Boolean((other.meta as any)?.sessionEnded || (other.meta as any)?.endedAt) ||
+          String(other.content || '').toLowerCase().includes('ended'))
+    )
     const durationMins = Number(m.meta.durationMins) || 30
     const startVal = m.meta.startedAt || m.created_at
-    return getDevotionState(startVal, durationMins, m.meta.endedAt) === 'live'
+    return getDevotionState(startVal, durationMins, m.meta.endedAt || newerEnd?.created_at) === 'live'
   })
 
   // Keep header LIVE badge synced with active cohort invite
@@ -1114,7 +1125,10 @@ export default function GroupChatPage() {
     const refreshed = await fetchGroupMessages(groupId)
     setMessages((prev) => mergeGroupServerMessages(prev, refreshed as any))
 
-    if (!endForAll) {
+    if (liveDiscipline === 'prayer' && liveDurationSecs < 60) {
+      setToastMessage('Prayer session under 1 minute was not counted (void).')
+      setTimeout(() => setToastMessage(null), 3500)
+    } else if (!endForAll) {
       setToastMessage('Left the group fellowship room ✓')
       setTimeout(() => setToastMessage(null), 3000)
     }
@@ -1329,8 +1343,8 @@ export default function GroupChatPage() {
         </div>
       )}
 
-      {/* 2. The Feed (Message Types: Standard Texts with Avatars & System Updates) */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
+      {/* 2. The Feed (Grouped with Date Dividers & Clear Sender Indications) */}
+      <div className="flex-1 overflow-y-auto px-4 py-4">
         {messages.length === 0 && (
           <div className="py-16 text-center space-y-2 flex flex-col items-center">
             <div className="w-12 h-12 rounded-full bg-card border border-border flex items-center justify-center text-[#FBBF24] shadow-xs">
@@ -1342,10 +1356,63 @@ export default function GroupChatPage() {
             </p>
           </div>
         )}
-        {messages.map((msg) => {
+        {messages.map((msg, idx) => {
           const isMe = msg.sender_id === (currentUser?.id || 'me')
+          const prevMsg = idx > 0 ? messages[idx - 1] : null
+          const msgDate = new Date(msg.created_at)
+          const prevDate = prevMsg ? new Date(prevMsg.created_at) : null
+          const showDateDivider =
+            !prevDate || msgDate.toDateString() !== prevDate.toDateString()
 
-          // Type 3: Clock-In Invites (Large, Premium Black Interactive Cards with Hostless Lifecycle)
+          const isSameSenderGroup =
+            !showDateDivider &&
+            prevMsg &&
+            prevMsg.sender_id === msg.sender_id &&
+            prevMsg.message_type !== 'system' &&
+            prevMsg.message_type !== 'clockin_invite' &&
+            msgDate.getTime() - (prevDate?.getTime() || 0) < 5 * 60 * 1000
+
+          const todayStr = new Date().toDateString()
+          const yesterday = new Date()
+          yesterday.setDate(yesterday.getDate() - 1)
+          const dateLabel =
+            msgDate.toDateString() === todayStr
+              ? 'Today'
+              : msgDate.toDateString() === yesterday.toDateString()
+              ? 'Yesterday'
+              : msgDate.toLocaleDateString([], { month: 'short', day: 'numeric' })
+
+          const timeLabel = msgDate.toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+
+          const spacingClass = idx === 0 ? '' : isSameSenderGroup ? 'mt-1.5' : 'mt-4'
+
+          const dateDividerEl = showDateDivider ? (
+            <div className="flex items-center gap-3 my-4">
+              <div className="flex-1 h-px bg-border/60" />
+              <span className="px-2.5 py-0.5 rounded-full bg-surface border border-border/70 text-[10px] font-bold text-text-muted uppercase tracking-wider">
+                {dateLabel}
+              </span>
+              <div className="flex-1 h-px bg-border/60" />
+            </div>
+          ) : null
+
+          const senderHeaderEl = !isSameSenderGroup ? (
+            <div className={`flex items-center gap-1.5 mb-1 px-1 ${isMe ? 'justify-end' : 'justify-start'}`}>
+              {!isMe && (
+                <div className="w-5 h-5 rounded-full bg-[#FBBF24]/20 border border-[#FBBF24]/40 text-[#B38F24] dark:text-[#FBBF24] text-[9px] font-black flex items-center justify-center shrink-0">
+                  {msg.sender_initial}
+                </div>
+              )}
+              <span className={`text-[10px] font-extrabold tracking-tight ${isMe ? 'text-[#B38F24] dark:text-[#FBBF24]' : 'text-text-secondary'}`}>
+                {isMe ? 'You' : msg.sender_name}
+              </span>
+            </div>
+          ) : null
+
+          // Type 3: Clock-In Invites (Large, Premium Interactive Cards with Hostless Lifecycle)
           if (msg.message_type === 'clockin_invite') {
             const discipline = msg.meta?.discipline || 'study'
             const durationMins = msg.meta?.durationMins || 30
@@ -1359,8 +1426,16 @@ export default function GroupChatPage() {
             const durationMs = durationMins * 60 * 1000
             const now = currentTimeTick
 
-            // Single source of truth devotion state (respects server-stamped endedAt)
-            const endedAt = msg.meta?.endedAt
+            // Single source of truth devotion state (respects server-stamped endedAt OR any newer system end marker)
+            const msgCreatedMs = new Date(msg.created_at).getTime()
+            const newerEndSystemMsg = messages.find(
+              (other) =>
+                other.message_type === 'system' &&
+                new Date(other.created_at).getTime() >= msgCreatedMs &&
+                (Boolean((other.meta as any)?.sessionEnded || (other.meta as any)?.endedAt) ||
+                  String(other.content || '').toLowerCase().includes('ended'))
+            )
+            const endedAt = msg.meta?.endedAt || newerEndSystemMsg?.created_at
             const devotionState = getDevotionState(targetStartTime, durationMins, endedAt)
             const isScheduledInFuture = devotionState === 'scheduled'
             const isLiveNow = devotionState === 'live'
@@ -1380,7 +1455,9 @@ export default function GroupChatPage() {
             const remainingMins = Math.max(1, Math.ceil(getRemainingSeconds(targetStartTime, durationMins) / 60))
 
             return (
-              <div key={msg.id} className="w-full flex justify-center my-3">
+              <React.Fragment key={msg.id}>
+                {dateDividerEl}
+                <div className="w-full flex justify-center my-4">
                 <div
                   onClick={() => {
                     if (isLiveNow) handleJoinGroupSession(msg)
@@ -1410,8 +1487,8 @@ export default function GroupChatPage() {
                         <h4 className="text-sm font-black text-text-primary tracking-tight">
                           Group Clock-in Invite
                         </h4>
-                        <span className="text-xs text-text-secondary font-mono-tabular">
-                          {durationMins} mins • {discipline}
+                        <span className="text-[11px] text-text-secondary font-medium block">
+                          Started by <strong className="text-text-primary">{isMe ? 'You' : msg.sender_name}</strong> • {durationMins}m {discipline}
                         </span>
                       </div>
                     </div>
@@ -1476,17 +1553,21 @@ export default function GroupChatPage() {
                   )}
                 </div>
               </div>
+              </React.Fragment>
             )
           }
 
           // Type 2: System Updates (Automated Centralized Blocks)
           if (msg.message_type === 'system') {
             return (
-              <div key={msg.id} className="w-full flex justify-center my-2">
-                <span className="px-4 py-1.5 rounded-full bg-[#E5E7EB]/80 dark:bg-neutral-800 text-[10px] font-bold text-text-primary dark:text-neutral-200 border border-transparent dark:border-white/10 max-w-sm text-center shadow-xs">
-                  {msg.content}
-                </span>
-              </div>
+              <React.Fragment key={msg.id}>
+                {dateDividerEl}
+                <div className="w-full flex justify-center my-3">
+                  <span className="px-4 py-1.5 rounded-full bg-[#E5E7EB]/80 dark:bg-neutral-800 text-[10px] font-bold text-text-primary dark:text-neutral-200 border border-transparent dark:border-white/10 max-w-sm text-center shadow-xs">
+                    {msg.content}
+                  </span>
+                </div>
+              </React.Fragment>
             )
           }
 
@@ -1494,19 +1575,11 @@ export default function GroupChatPage() {
           if (msg.message_type === 'image' || (msg as any).meta?.imageUrl) {
             const imgUrl = (msg as any).meta?.imageUrl || msg.content
             return (
-              <div
-                key={msg.id}
-                className={`flex flex-col group ${isMe ? 'items-end' : 'items-start'}`}
-              >
-                {!isMe && (
-                  <div className="flex items-center gap-1.5 mb-1 px-1">
-                    <div className="w-5 h-5 rounded-full bg-neutral-200 dark:bg-neutral-800 text-neutral-800 dark:text-neutral-200 border border-border/80 dark:border-white/15 text-[9px] font-bold flex items-center justify-center">
-                      {msg.sender_initial}
-                    </div>
-                    <span className="text-[10px] font-bold text-text-secondary">{msg.sender_name}</span>
-                  </div>
-                )}
-                <div className="flex items-center gap-1 max-w-[85%]">
+              <React.Fragment key={msg.id}>
+                {dateDividerEl}
+                <div className={`flex flex-col group ${spacingClass} ${isMe ? 'items-end' : 'items-start'}`}>
+                  {senderHeaderEl}
+                  <div className="flex items-center gap-1 max-w-[85%]">
                   {isMe && (
                     <button
                       type="button"
@@ -1547,13 +1620,11 @@ export default function GroupChatPage() {
                     </button>
                   )}
                 </div>
-                <span className="text-[9px] text-text-muted mt-0.5 px-1 font-mono-tabular">
-                  {new Date(msg.created_at).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
+                <span className="text-[10px] text-text-muted mt-1 px-1.5 font-mono-tabular">
+                  {timeLabel}
                 </span>
               </div>
+              </React.Fragment>
             )
           }
 
@@ -1574,19 +1645,11 @@ export default function GroupChatPage() {
             }
 
             return (
-              <div
-                key={msg.id}
-                className={`flex flex-col group ${isMe ? 'items-end' : 'items-start'}`}
-              >
-                {!isMe && (
-                  <div className="flex items-center gap-1.5 mb-1 px-1">
-                    <div className="w-5 h-5 rounded-full bg-neutral-100 dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border border-neutral-300 dark:border-neutral-700 text-[9px] font-bold flex items-center justify-center">
-                      {msg.sender_initial}
-                    </div>
-                    <span className="text-[10px] font-bold text-text-secondary dark:text-neutral-400">{msg.sender_name}</span>
-                  </div>
-                )}
-                <div className="flex items-center gap-1 max-w-[88%] sm:max-w-md">
+              <React.Fragment key={msg.id}>
+                {dateDividerEl}
+                <div className={`flex flex-col group ${spacingClass} ${isMe ? 'items-end' : 'items-start'}`}>
+                  {senderHeaderEl}
+                  <div className="flex items-center gap-1 max-w-[88%] sm:max-w-md">
                   {isMe && (
                     <button
                       type="button"
@@ -1640,68 +1703,56 @@ export default function GroupChatPage() {
                     </button>
                   )}
                 </div>
-                <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-0.5 px-1 font-mono-tabular">
-                  {new Date(msg.created_at).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
+                <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-1 px-1.5 font-mono-tabular">
+                  {timeLabel}
                 </span>
               </div>
+              </React.Fragment>
             )
           }
 
-          // Type 1: Standard Texts with Sender Avatar & Name above bubble
+          // Type 1: Standard Texts (Grouped with Clear High-Contrast Sent vs Received Bubbles)
           return (
-            <div
-              key={msg.id}
-              className={`flex flex-col group ${isMe ? 'items-end' : 'items-start'}`}
-            >
-              {!isMe && (
-                <div className="flex items-center gap-1.5 mb-1 px-1">
-                  <div className="w-5 h-5 rounded-full bg-neutral-100 dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 border border-neutral-300 dark:border-neutral-700 text-[9px] font-bold flex items-center justify-center">
-                    {msg.sender_initial}
+            <React.Fragment key={msg.id}>
+              {dateDividerEl}
+              <div className={`flex flex-col group ${spacingClass} ${isMe ? 'items-end' : 'items-start'}`}>
+                {senderHeaderEl}
+                <div className="flex items-center gap-1 max-w-[82%] sm:max-w-[74%]">
+                  {isMe && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteMessage(msg.id)}
+                      className="opacity-0 group-hover:opacity-100 p-1 text-text-muted hover:text-rose-500 transition-opacity cursor-pointer"
+                      title="Delete message"
+                    >
+                      <Trash size={12} />
+                    </button>
+                  )}
+                  <div
+                    className={`px-3.5 py-2.5 rounded-2xl text-[13px] leading-relaxed shadow-xs ${
+                      isMe
+                        ? 'bg-[#141414] text-white dark:bg-[#FBBF24] dark:text-[#1A1610] dark:font-medium rounded-tr-xs'
+                        : 'bg-card text-text-primary border border-border rounded-tl-xs'
+                    }`}
+                  >
+                    <p className="whitespace-pre-line break-words">{msg.content}</p>
                   </div>
-                  <span className="text-[10px] font-bold text-text-secondary dark:text-neutral-400">{msg.sender_name}</span>
+                  {!isMe && isHostUser && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteMessage(msg.id)}
+                      className="opacity-0 group-hover:opacity-100 p-1 text-text-muted hover:text-rose-500 transition-opacity cursor-pointer"
+                      title="Moderate & delete message (Admin)"
+                    >
+                      <Trash size={12} />
+                    </button>
+                  )}
                 </div>
-              )}
-              <div className="flex items-center gap-1 max-w-[85%]">
-                {isMe && (
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteMessage(msg.id)}
-                    className="opacity-0 group-hover:opacity-100 p-1 text-text-muted hover:text-rose-500 transition-opacity cursor-pointer"
-                    title="Delete message"
-                  >
-                    <Trash size={12} />
-                  </button>
-                )}
-                <div
-                  className={`px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed shadow-xs ${
-                    isMe
-                      ? 'bg-[#0E0E0E] text-white dark:bg-neutral-800 dark:text-neutral-100 border border-transparent dark:border-neutral-700 rounded-br-xs'
-                      : 'bg-card text-text-primary dark:text-neutral-100 border border-border dark:border-neutral-700/80 rounded-bl-xs'
-                  }`}
-                >
-                  <p className="whitespace-pre-line">{msg.content}</p>
-                </div>
-                {!isMe && isHostUser && (
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteMessage(msg.id)}
-                    className="opacity-0 group-hover:opacity-100 p-1 text-text-muted hover:text-rose-500 transition-opacity cursor-pointer"
-                    title="Moderate & delete message (Admin)"
-                  >
-                    <Trash size={12} />
-                  </button>
-                )}
+                <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-1 px-1.5 font-mono-tabular">
+                  {timeLabel}
+                </span>
               </div>
-              <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-0.5 px-1 font-mono-tabular">
-                {new Date(msg.created_at).toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </span>
-            </div>
+            </React.Fragment>
           )
         })}
         <div ref={messagesEndRef} />
@@ -2442,10 +2493,22 @@ export default function GroupChatPage() {
                   ) : (
                     <span className="text-emerald-300/90">
                       {totalPresent} {totalPresent === 1 ? 'believer' : 'believers'} present
-                      {activePeers.length > 0 ? ' • Voice live' : ''}
+                      {voiceStatus === 'connected' || activePeers.length > 0
+                        ? ` • Voice connected (${activePeers.length})`
+                        : totalPresent > 1
+                        ? voiceStatus === 'reconnecting'
+                          ? ' • Reconnecting voice...'
+                          : ' • Connecting voice...'
+                        : ''}
                     </span>
                   )}
                 </p>
+
+                {micErrorReason && (
+                  <p className="text-[11px] font-semibold text-amber-300/90 text-center max-w-xs">
+                    {micErrorReason}
+                  </p>
+                )}
 
                 {/* iPhone / Browser Autoplay Unlock Pill (only when blocked) */}
                 {audioBlocked && (

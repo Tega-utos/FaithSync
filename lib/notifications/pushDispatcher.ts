@@ -60,6 +60,78 @@ export function getPushIconUrl(type?: string, icon?: string): string {
   return '/assets/logo.png'
 }
 
+/**
+ * Resiliently inserts in-app notification rows regardless of whether the live
+ * Supabase `public.notifications` table uses `read` or `is_read`, or omits
+ * optional `sender_id` / `title` columns.
+ */
+async function insertInAppNotifications(
+  supabase: SupabaseClient,
+  targetUserIds: string[],
+  params: {
+    senderId?: string
+    type: string
+    title: string
+    message: string
+    routeUrl: string
+    notifIcon: string
+  }
+) {
+  const { senderId, type, title, message, routeUrl, notifIcon } = params
+
+  // Attempt 1: Canonical live schema (matches database.types.ts: user_id, type, text, icon_type, read, route_url)
+  const canonicalRows = targetUserIds.map((tId) => ({
+    user_id: tId,
+    type,
+    text: message,
+    icon_type: notifIcon,
+    read: false,
+    route_url: routeUrl,
+  }))
+
+  const first = await (supabase.from('notifications') as any).insert(canonicalRows)
+  if (!first.error) return { ok: true }
+
+  const errMsg = String(first.error?.message || '').toLowerCase()
+
+  // Attempt 2: Extended schema (is_read, title, sender_id)
+  if (errMsg.includes('read') || errMsg.includes('column')) {
+    const extendedRows = targetUserIds.map((tId) => ({
+      user_id: tId,
+      sender_id: senderId || null,
+      type,
+      title,
+      text: message,
+      icon_type: notifIcon,
+      is_read: false,
+      route_url: routeUrl,
+    }))
+    const second = await (supabase.from('notifications') as any).insert(extendedRows)
+    if (!second.error) return { ok: true }
+  }
+
+  // Attempt 3: Minimal universal fallback (relies on DB default for read/is_read, safe type if CHECK constraint rejects custom type)
+  const isCheckViolation =
+    first.error?.code === '23514' || errMsg.includes('check constraint')
+  const safeType = isCheckViolation ? 'nudge' : type
+  const minimalRows = targetUserIds.map((tId) => ({
+    user_id: tId,
+    type: safeType,
+    text: message,
+    icon_type: notifIcon,
+    route_url: routeUrl,
+  }))
+
+  const third = await (supabase.from('notifications') as any).insert(minimalRows)
+  if (!third.error) return { ok: true }
+
+  console.error('In-app notification insert failed across all fallbacks:', {
+    firstError: first.error?.message,
+    thirdError: third.error?.message,
+  })
+  return { ok: false, error: third.error }
+}
+
 export async function dispatchServerNotification({
   supabase,
   senderId,
@@ -71,38 +143,38 @@ export async function dispatchServerNotification({
   url,
   icon,
 }: DispatchNotificationParams) {
-  if (!targetUserIds || targetUserIds.length === 0) return { success: true, count: 0 }
+  const uniqueTargets = Array.from(new Set((targetUserIds || []).filter(Boolean)))
+  if (uniqueTargets.length === 0) return { success: true, count: 0, inAppSaved: false, pushSent: 0 }
 
   const routeUrl = url || '/sync'
   const notifIcon = icon || 'bell'
   const pushIconUrl = getPushIconUrl(type, notifIcon)
 
-  // 1. Insert In-App Notifications
+  // 1. Insert In-App Notifications (resilient across schema variants)
+  let inAppSaved = false
   try {
-    const notificationsToInsert = targetUserIds.map((tId) => ({
-      user_id: tId,
-      sender_id: senderId || null,
-      text: message,
-      title: title,
-      type: type,
-      is_read: false,
-      route_url: routeUrl,
-      icon_type: notifIcon,
-    }))
-
-    await (supabase.from('notifications') as any).insert(notificationsToInsert)
+    const res = await insertInAppNotifications(supabase, uniqueTargets, {
+      senderId,
+      type,
+      title,
+      message,
+      routeUrl,
+      notifIcon,
+    })
+    inAppSaved = res.ok
   } catch (dbErr) {
-    console.error('In-app notification insert note:', dbErr)
+    console.error('In-app notification insert exception:', dbErr)
   }
 
   // 2. Dispatch Web Push (uses SECURITY DEFINER RPC so sender can reach recipient push_subscriptions across RLS)
+  let pushSent = 0
   try {
     let subscriptions: any[] | null = null
 
     try {
       const { data: rpcSubs, error: rpcErr } = await (supabase as any).rpc(
         'get_push_subscriptions_for_users',
-        { target_ids: targetUserIds }
+        { target_ids: uniqueTargets }
       )
       if (!rpcErr && Array.isArray(rpcSubs)) {
         subscriptions = rpcSubs
@@ -112,22 +184,20 @@ export async function dispatchServerNotification({
     if (!subscriptions) {
       const { data: directSubs } = await ((supabase as any).from('push_subscriptions'))
         .select('id, user_id, endpoint, p256dh, auth_key, auth')
-        .in('user_id', targetUserIds)
+        .in('user_id', uniqueTargets)
       subscriptions = directSubs || []
     }
 
-    if (
-      subscriptions &&
-      subscriptions.length > 0 &&
-      process.env.VAPID_PRIVATE_KEY &&
-      process.env.VAPID_PUBLIC_KEY
-    ) {
+    const vapidPublic = process.env.VAPID_PUBLIC_KEY || process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY
+    const vapidPrivate = process.env.VAPID_PRIVATE_KEY
+
+    if (subscriptions && subscriptions.length > 0 && vapidPublic && vapidPrivate) {
       try {
         const webpush = await import('web-push')
         webpush.default.setVapidDetails(
           process.env.VAPID_SUBJECT || 'mailto:support@faithsync.app',
-          process.env.VAPID_PUBLIC_KEY,
-          process.env.VAPID_PRIVATE_KEY
+          vapidPublic,
+          vapidPrivate
         )
 
         const payload = JSON.stringify({
@@ -161,6 +231,7 @@ export async function dispatchServerNotification({
                 },
                 payload
               )
+              pushSent += 1
             } catch (pushErr: any) {
               if (pushErr?.statusCode === 410 || pushErr?.statusCode === 404) {
                 if (sub.id) expiredSubIds.push(sub.id)
@@ -182,5 +253,5 @@ export async function dispatchServerNotification({
     console.error('Push lookup note:', pushLookupErr)
   }
 
-  return { success: true, count: targetUserIds.length }
+  return { success: true, count: uniqueTargets.length, inAppSaved, pushSent }
 }

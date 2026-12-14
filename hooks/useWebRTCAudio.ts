@@ -3,11 +3,20 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { createClient } from '@/lib/supabase/client'
 
+export type VoiceConnectionStatus =
+  | 'idle'
+  | 'connecting'
+  | 'waiting'
+  | 'connected'
+  | 'reconnecting'
+
 interface UseWebRTCAudioOptions {
   roomId: string | null
   userId: string | null
   userName?: string
   isEnabled: boolean
+  /** Telegram 1-on-1 calls start with mic live; group calls can start muted or live */
+  startUnmuted?: boolean
   onSpeakingChange?: (isSpeaking: boolean) => void
   onPeerSpeakingChange?: (peerId: string, isSpeaking: boolean) => void
 }
@@ -16,8 +25,9 @@ interface PeerConnectionState {
   pc: RTCPeerConnection
   audioElement: HTMLAudioElement
   pendingCandidates: RTCIceCandidateInit[]
-  isMuted: boolean
-  isSpeaking: boolean
+  makingOffer: boolean
+  ignoreOffer: boolean
+  isPolite: boolean
 }
 
 export function useWebRTCAudio({
@@ -25,10 +35,11 @@ export function useWebRTCAudio({
   userId,
   userName = 'Member',
   isEnabled,
+  startUnmuted = true,
   onSpeakingChange,
   onPeerSpeakingChange,
 }: UseWebRTCAudioOptions) {
-  const [isMicMuted, setIsMicMuted] = useState(true) // Muted by default on entry
+  const [isMicMuted, setIsMicMuted] = useState(!startUnmuted)
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false)
   const [isSelfSpeaking, setIsSelfSpeaking] = useState(false)
   const [activePeers, setActivePeers] = useState<string[]>([])
@@ -36,12 +47,16 @@ export function useWebRTCAudio({
   const [peerMuteStates, setPeerMuteStates] = useState<Record<string, boolean>>({})
   const [isInitialized, setIsInitialized] = useState(false)
   const [hasMicPermission, setHasMicPermission] = useState<boolean | null>(null)
+  const [micErrorReason, setMicErrorReason] = useState<string | null>(null)
   const [audioBlocked, setAudioBlocked] = useState(false)
+  const [voiceStatus, setVoiceStatus] = useState<VoiceConnectionStatus>('idle')
 
-  // Stable refs so inline callbacks or speaker toggles NEVER tear down the WebRTC session
+  // Stable refs so inline callbacks or speaker toggles NEVER tear down the call
   const onSpeakingChangeRef = useRef(onSpeakingChange)
   const onPeerSpeakingChangeRef = useRef(onPeerSpeakingChange)
   const isSpeakerMutedRef = useRef(isSpeakerMuted)
+  const startUnmutedRef = useRef(startUnmuted)
+  const userIdRef = useRef(userId)
 
   useEffect(() => {
     onSpeakingChangeRef.current = onSpeakingChange
@@ -55,93 +70,140 @@ export function useWebRTCAudio({
     isSpeakerMutedRef.current = isSpeakerMuted
   }, [isSpeakerMuted])
 
+  useEffect(() => {
+    startUnmutedRef.current = startUnmuted
+  }, [startUnmuted])
+
+  useEffect(() => {
+    userIdRef.current = userId
+  }, [userId])
+
   const localStreamRef = useRef<MediaStream | null>(null)
   const peerConnectionsRef = useRef<Map<string, PeerConnectionState>>(new Map())
   const audioContextRef = useRef<AudioContext | null>(null)
   const analyserRef = useRef<AnalyserNode | null>(null)
   const animFrameRef = useRef<number | null>(null)
   const iceServersRef = useRef<RTCIceServer[]>([
-    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    {
+      urls: [
+        'stun:stun.cloudflare.com:3478',
+        'stun:stun.l.google.com:19302',
+        'stun:stun1.l.google.com:19302',
+      ],
+    },
   ])
   const channelRef = useRef<any>(null)
-  const userIdRef = useRef(userId)
+  const mountedRef = useRef(false)
 
-  useEffect(() => {
-    userIdRef.current = userId
-  }, [userId])
+  // Helper: safely play a remote audio element & flag autoplay block if needed
+  const tryPlayAudioElement = useCallback(async (audioEl: HTMLAudioElement) => {
+    audioEl.muted = isSpeakerMutedRef.current
+    audioEl.volume = 1.0
+    if (!audioEl.srcObject) return true
+    try {
+      await audioEl.play()
+      setAudioBlocked(false)
+      return true
+    } catch {
+      setAudioBlocked(true)
+      return false
+    }
+  }, [])
 
-  // Helper: unlock / resume all audio elements & AudioContext (crucial for iPhone Safari / PWA)
+  // Helper: unlock / resume all remote audio elements & AudioContext on user gesture (crucial for iOS Safari / Chrome)
   const unlockAudio = useCallback(async () => {
     if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
       await audioContextRef.current.resume().catch(() => {})
     }
-    let stillBlocked = false
+    let anyBlocked = false
     for (const { audioElement } of peerConnectionsRef.current.values()) {
-      audioElement.muted = isSpeakerMutedRef.current
-      if (audioElement.srcObject) {
+      const ok = await tryPlayAudioElement(audioElement)
+      if (!ok) anyBlocked = true
+    }
+    setAudioBlocked(anyBlocked)
+  }, [tryPlayAudioElement])
+
+  // Helper: cleanly destroy a single peer connection
+  const destroyPeerConnection = useCallback((peerId: string) => {
+    const state = peerConnectionsRef.current.get(peerId)
+    if (!state) return
+    try {
+      state.audioElement.srcObject = null
+      state.audioElement.pause()
+      if (state.audioElement.parentNode) {
+        state.audioElement.parentNode.removeChild(state.audioElement)
+      }
+      state.pc.onicecandidate = null
+      state.pc.ontrack = null
+      state.pc.onnegotiationneeded = null
+      state.pc.oniceconnectionstatechange = null
+      state.pc.onconnectionstatechange = null
+      state.pc.close()
+    } catch {}
+    peerConnectionsRef.current.delete(peerId)
+    setActivePeers((prev) => prev.filter((id) => id !== peerId))
+    setSpeakingPeers((prev) => {
+      if (!(peerId in prev)) return prev
+      const next = { ...prev }
+      delete next[peerId]
+      return next
+    })
+  }, [])
+
+  // Helper: attach local audio track to an existing peer via replaceTrack (zero SDP breakage!)
+  const attachLocalTrackToPeer = useCallback(
+    async (pc: RTCPeerConnection, stream: MediaStream) => {
+      const audioTrack = stream.getAudioTracks()[0]
+      if (!audioTrack) return
+
+      const transceivers = pc.getTransceivers()
+      const audioTransceiver = transceivers.find(
+        (t) =>
+          t.sender?.track?.kind === 'audio' ||
+          t.receiver?.track?.kind === 'audio' ||
+          t.mid === '0'
+      )
+
+      if (audioTransceiver) {
         try {
-          await audioElement.play()
-        } catch {
-          stillBlocked = true
+          if (audioTransceiver.direction === 'recvonly' || audioTransceiver.direction === 'inactive') {
+            audioTransceiver.direction = 'sendrecv'
+          }
+          await audioTransceiver.sender.replaceTrack(audioTrack)
+          return
+        } catch (err) {
+          console.warn('replaceTrack fallback to addTrack:', err)
         }
       }
-    }
-    setAudioBlocked(stillBlocked)
-  }, [])
 
-  // Helper: create and send an SDP offer for a given peer
-  const sendOfferToPeer = useCallback(async (targetPeerId: string, pc: RTCPeerConnection) => {
-    const uid = userIdRef.current
-    if (!channelRef.current || !uid) return
-    try {
-      const offer = await pc.createOffer({
-        offerToReceiveAudio: true,
-        offerToReceiveVideo: false,
-      })
-      await pc.setLocalDescription(offer)
-      channelRef.current.send({
-        type: 'broadcast',
-        event: 'offer',
-        payload: {
-          senderId: uid,
-          targetId: targetPeerId,
-          sdp: pc.localDescription,
-        },
-      })
-    } catch (err) {
-      console.error('Error creating/sending WebRTC offer:', err)
-    }
-  }, [])
+      const hasSender = pc.getSenders().some((s) => s.track && s.track.kind === 'audio')
+      if (!hasSender) {
+        pc.addTrack(audioTrack, stream)
+      }
+    },
+    []
+  )
 
-  // 1. Fetch ICE Servers configuration (STUN/TURN)
-  useEffect(() => {
-    fetch('/api/webrtc/ice-servers')
-      .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) {
-          iceServersRef.current = data.iceServers
-        }
-      })
-      .catch((err) => {
-        console.warn('Fallback to standard STUN server:', err)
-      })
-  }, [])
-
-  // 2. Setup Local Audio Stream & Speaking Decibel Monitor
+  // 1. Setup Local Microphone Stream & Speaking Level Detector
   const setupLocalAudio = useCallback(
-    async (startUnmuted = false): Promise<MediaStream | null> => {
-      if (localStreamRef.current && localStreamRef.current.getAudioTracks().length > 0) {
-        if (startUnmuted) {
-          localStreamRef.current.getAudioTracks().forEach((track) => {
-            track.enabled = true
-          })
-          setIsMicMuted(false)
-        }
+    async (wantUnmuted: boolean): Promise<MediaStream | null> => {
+      if (
+        localStreamRef.current &&
+        localStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
+      ) {
+        localStreamRef.current.getAudioTracks().forEach((track) => {
+          track.enabled = wantUnmuted
+        })
+        setIsMicMuted(!wantUnmuted)
+        setHasMicPermission(true)
+        setMicErrorReason(null)
         return localStreamRef.current
       }
 
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         setHasMicPermission(false)
+        setIsMicMuted(true)
+        setMicErrorReason('Microphone requires HTTPS or localhost.')
         return null
       }
 
@@ -151,38 +213,43 @@ export function useWebRTCAudio({
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
+            channelCount: 1,
           },
           video: false,
         })
 
         stream.getAudioTracks().forEach((track) => {
-          track.enabled = startUnmuted
+          track.enabled = wantUnmuted
         })
 
         localStreamRef.current = stream
         setHasMicPermission(true)
-        setIsMicMuted(!startUnmuted)
+        setMicErrorReason(null)
+        setIsMicMuted(!wantUnmuted)
 
-        // Add audio track to any existing peer connections AND renegotiate
-        for (const [peerId, { pc }] of peerConnectionsRef.current.entries()) {
-          const senders = pc.getSenders()
-          const hasAudio = senders.some((s) => s.track && s.track.kind === 'audio')
-          if (!hasAudio) {
-            stream.getAudioTracks().forEach((track) => {
-              pc.addTrack(track, stream)
-            })
-            if (pc.signalingState === 'stable') {
-              sendOfferToPeer(peerId, pc)
-            }
-          }
+        // Attach via replaceTrack to every existing peer connection immediately!
+        for (const { pc } of peerConnectionsRef.current.values()) {
+          await attachLocalTrackToPeer(pc, stream)
         }
 
-        // Audio analysis for speaking detection
+        // Notify peers of our mute state
+        if (channelRef.current && userIdRef.current) {
+          channelRef.current.send({
+            type: 'broadcast',
+            event: 'mute_state',
+            payload: { peerId: userIdRef.current, isMuted: !wantUnmuted },
+          })
+        }
+
+        // Speaking detection via WebAudio Analyser
         try {
           const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
           if (AudioCtx) {
-            const ctx = new AudioCtx()
+            const ctx = audioContextRef.current || new AudioCtx()
             audioContextRef.current = ctx
+            if (ctx.state === 'suspended') {
+              ctx.resume().catch(() => {})
+            }
             const source = ctx.createMediaStreamSource(stream)
             const analyser = ctx.createAnalyser()
             analyser.fftSize = 256
@@ -195,11 +262,11 @@ export function useWebRTCAudio({
 
             let speakingCount = 0
             const checkVolume = () => {
-              if (!analyserRef.current || !localStreamRef.current) return
+              if (!mountedRef.current || !analyserRef.current || !localStreamRef.current) return
 
               const isAudioTrackLive = localStreamRef.current
                 .getAudioTracks()
-                .some((t) => t.enabled)
+                .some((t) => t.enabled && t.readyState === 'live')
 
               if (isAudioTrackLive) {
                 analyserRef.current.getByteFrequencyData(dataArray)
@@ -208,23 +275,17 @@ export function useWebRTCAudio({
                   sum += dataArray[i]
                 }
                 const average = sum / bufferLength
-
-                if (average > 16) {
-                  speakingCount = Math.min(speakingCount + 1, 10)
-                } else {
-                  speakingCount = Math.max(speakingCount - 1, 0)
-                }
+                speakingCount = average > 14 ? Math.min(speakingCount + 1, 10) : Math.max(speakingCount - 1, 0)
 
                 const speaking = speakingCount >= 2
                 setIsSelfSpeaking((prev) => {
                   if (prev !== speaking) {
                     onSpeakingChangeRef.current?.(speaking)
-                    const uid = userIdRef.current
-                    if (channelRef.current && uid) {
+                    if (channelRef.current && userIdRef.current) {
                       channelRef.current.send({
                         type: 'broadcast',
                         event: 'speaking_state',
-                        payload: { peerId: uid, isSpeaking: speaking },
+                        payload: { peerId: userIdRef.current, isSpeaking: speaking },
                       })
                     }
                   }
@@ -234,12 +295,11 @@ export function useWebRTCAudio({
                 setIsSelfSpeaking((prev) => {
                   if (prev) {
                     onSpeakingChangeRef.current?.(false)
-                    const uid = userIdRef.current
-                    if (channelRef.current && uid) {
+                    if (channelRef.current && userIdRef.current) {
                       channelRef.current.send({
                         type: 'broadcast',
                         event: 'speaking_state',
-                        payload: { peerId: uid, isSpeaking: false },
+                        payload: { peerId: userIdRef.current, isSpeaking: false },
                       })
                     }
                   }
@@ -250,64 +310,98 @@ export function useWebRTCAudio({
               animFrameRef.current = requestAnimationFrame(checkVolume)
             }
 
+            if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current)
             animFrameRef.current = requestAnimationFrame(checkVolume)
           }
         } catch (audioCtxErr) {
-          console.warn('AudioContext voice detector error:', audioCtxErr)
+          console.warn('AudioContext voice detector note:', audioCtxErr)
         }
 
         return stream
       } catch (err: any) {
         console.warn('Mic permission error / denied:', err)
         setHasMicPermission(false)
+        setIsMicMuted(true)
+        setMicErrorReason(
+          err?.name === 'NotAllowedError'
+            ? 'Microphone permission denied — allow mic access to speak.'
+            : 'Microphone unavailable on this device.'
+        )
         return null
       }
     },
-    [sendOfferToPeer]
+    [attachLocalTrackToPeer]
   )
 
-  // 3. Create Peer Connection for a specific peer (stable across re-renders)
-  const createPeerConnection = useCallback(
-    (targetPeerId: string, isInitiator: boolean) => {
+  // 2. Create or Reuse Peer Connection with WebRTC Perfect Negotiation
+  const getOrCreatePeerConnection = useCallback(
+    (targetPeerId: string, forceReset = false): PeerConnectionState => {
       const existing = peerConnectionsRef.current.get(targetPeerId)
       if (existing) {
-        return existing.pc
+        const isDead =
+          forceReset ||
+          existing.pc.connectionState === 'failed' ||
+          existing.pc.connectionState === 'closed' ||
+          existing.pc.iceConnectionState === 'failed' ||
+          existing.pc.iceConnectionState === 'closed'
+        if (!isDead) {
+          return existing
+        }
+        destroyPeerConnection(targetPeerId)
       }
+
+      const uid = userIdRef.current || ''
+      const isPolite = uid > targetPeerId
 
       const pc = new RTCPeerConnection({
         iceServers: iceServersRef.current,
-        iceCandidatePoolSize: 4,
+        iceCandidatePoolSize: 6,
       })
 
-      // Attach audio element to DOM with playsInline for iOS Safari / PWA reliability
+      // DOM-attached playsInline <audio> element for iOS Safari / Android Chrome / Desktop reliability
       const audioEl = document.createElement('audio')
       audioEl.autoplay = true
       audioEl.setAttribute('playsinline', 'true')
       audioEl.setAttribute('webkit-playsinline', 'true')
-      audioEl.style.display = 'none'
+      audioEl.style.position = 'fixed'
+      audioEl.style.width = '0'
+      audioEl.style.height = '0'
+      audioEl.style.opacity = '0'
+      audioEl.style.pointerEvents = 'none'
       audioEl.volume = 1.0
       audioEl.muted = isSpeakerMutedRef.current
       if (typeof document !== 'undefined' && document.body) {
         document.body.appendChild(audioEl)
       }
 
-      // Attach remote tracks
+      const peerState: PeerConnectionState = {
+        pc,
+        audioElement: audioEl,
+        pendingCandidates: [],
+        makingOffer: false,
+        ignoreOffer: false,
+        isPolite,
+      }
+
+      peerConnectionsRef.current.set(targetPeerId, peerState)
+
+      // Handle incoming remote audio track (and replay on track unmute!)
       pc.ontrack = (event) => {
         const remoteStream = event.streams?.[0] || new MediaStream([event.track])
         audioEl.srcObject = remoteStream
-        audioEl.muted = isSpeakerMutedRef.current
-        audioEl.play().then(
-          () => setAudioBlocked(false),
-          (playErr) => {
-            console.warn('iOS/Browser autoplay blocked — tap to enable audio:', playErr)
-            setAudioBlocked(true)
-          }
-        )
+        tryPlayAudioElement(audioEl)
+
+        event.track.onunmute = () => {
+          tryPlayAudioElement(audioEl)
+        }
       }
 
-      // Ensure an audio transceiver exists even if mic permission wasn't granted yet (allows smooth unmute renegotiation)
-      if (localStreamRef.current && localStreamRef.current.getAudioTracks().length > 0) {
-        localStreamRef.current.getTracks().forEach((track) => {
+      // Always allocate a sendrecv audio transceiver up front so replaceTrack works with zero renegotiation
+      if (
+        localStreamRef.current &&
+        localStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
+      ) {
+        localStreamRef.current.getAudioTracks().forEach((track) => {
           pc.addTrack(track, localStreamRef.current!)
         })
       } else {
@@ -316,15 +410,44 @@ export function useWebRTCAudio({
         } catch {}
       }
 
-      // Send local ICE candidates to peer
+      // Perfect Negotiation: trigger offer cleanly whenever negotiation is needed
+      pc.onnegotiationneeded = async () => {
+        const currentUid = userIdRef.current
+        if (!channelRef.current || !currentUid) return
+        // Only the impolite peer initiates the very first offer to prevent glare on simultaneous join
+        if (isPolite && !pc.remoteDescription) return
+        try {
+          peerState.makingOffer = true
+          const offer = await pc.createOffer({
+            offerToReceiveAudio: true,
+            offerToReceiveVideo: false,
+          })
+          if (pc.signalingState !== 'stable') return
+          await pc.setLocalDescription(offer)
+          channelRef.current.send({
+            type: 'broadcast',
+            event: 'description',
+            payload: {
+              senderId: currentUid,
+              targetId: targetPeerId,
+              description: pc.localDescription,
+            },
+          })
+        } catch (err) {
+          console.warn('WebRTC negotiation error:', err)
+        } finally {
+          peerState.makingOffer = false
+        }
+      }
+
       pc.onicecandidate = (event) => {
-        const uid = userIdRef.current
-        if (event.candidate && channelRef.current && uid) {
+        const currentUid = userIdRef.current
+        if (event.candidate && channelRef.current && currentUid) {
           channelRef.current.send({
             type: 'broadcast',
             event: 'ice_candidate',
             payload: {
-              senderId: uid,
+              senderId: currentUid,
               targetId: targetPeerId,
               candidate: event.candidate.toJSON(),
             },
@@ -332,64 +455,132 @@ export function useWebRTCAudio({
         }
       }
 
+      const syncConnectionStatus = () => {
+        if (!mountedRef.current) return
+        const connectedIds: string[] = []
+        let anyReconnecting = false
+        for (const [pid, st] of peerConnectionsRef.current.entries()) {
+          if (
+            st.pc.connectionState === 'connected' ||
+            st.pc.iceConnectionState === 'connected' ||
+            st.pc.iceConnectionState === 'completed'
+          ) {
+            connectedIds.push(pid)
+          } else if (
+            st.pc.connectionState === 'disconnected' ||
+            st.pc.iceConnectionState === 'disconnected'
+          ) {
+            anyReconnecting = true
+          }
+        }
+        setActivePeers(connectedIds)
+        if (connectedIds.length > 0) {
+          setVoiceStatus('connected')
+        } else if (anyReconnecting) {
+          setVoiceStatus('reconnecting')
+        } else if (peerConnectionsRef.current.size > 0) {
+          setVoiceStatus('connecting')
+        } else {
+          setVoiceStatus('waiting')
+        }
+      }
+
       pc.oniceconnectionstatechange = () => {
         if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
-          setActivePeers((prev) => (prev.includes(targetPeerId) ? prev : [...prev, targetPeerId]))
+          tryPlayAudioElement(audioEl)
         } else if (pc.iceConnectionState === 'failed') {
           try {
             pc.restartIce()
           } catch {}
         }
+        syncConnectionStatus()
       }
 
       pc.onconnectionstatechange = () => {
-        if (
-          pc.connectionState === 'disconnected' ||
-          pc.connectionState === 'failed' ||
-          pc.connectionState === 'closed'
-        ) {
-          setActivePeers((prev) => prev.filter((id) => id !== targetPeerId))
+        if (pc.connectionState === 'connected') {
+          tryPlayAudioElement(audioEl)
+        } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
           setSpeakingPeers((prev) => {
             const next = { ...prev }
             delete next[targetPeerId]
             return next
           })
-        } else if (pc.connectionState === 'connected') {
-          setActivePeers((prev) => (prev.includes(targetPeerId) ? prev : [...prev, targetPeerId]))
         }
+        syncConnectionStatus()
       }
 
-      peerConnectionsRef.current.set(targetPeerId, {
-        pc,
-        audioElement: audioEl,
-        pendingCandidates: [],
-        isMuted: false,
-        isSpeaking: false,
-      })
-
-      if (isInitiator) {
-        sendOfferToPeer(targetPeerId, pc)
-      }
-
-      return pc
+      return peerState
     },
-    [sendOfferToPeer]
+    [destroyPeerConnection, tryPlayAudioElement]
   )
 
-  // 4. Main Lifecycle: Connect to Supabase Realtime Signaling Channel (ONLY restarts when room/enabled changes!)
-  useEffect(() => {
-    if (!isEnabled || !roomId || !userId) return
+  // Helper: explicitly kick off an offer from the impolite peer (smaller userId)
+  const initiateOfferIfLeader = useCallback(
+    async (peerId: string, forceReset = false) => {
+      const uid = userIdRef.current
+      if (!uid || !channelRef.current || peerId === uid) return
+      const peerState = getOrCreatePeerConnection(peerId, forceReset)
+      if (peerState.isPolite) return // Wait for leader's offer
+      if (peerState.makingOffer || peerState.pc.signalingState !== 'stable') return
 
-    let isMounted = true
+      try {
+        peerState.makingOffer = true
+        const offer = await peerState.pc.createOffer({
+          offerToReceiveAudio: true,
+          offerToReceiveVideo: false,
+        })
+        if (peerState.pc.signalingState !== 'stable') return
+        await peerState.pc.setLocalDescription(offer)
+        channelRef.current.send({
+          type: 'broadcast',
+          event: 'description',
+          payload: {
+            senderId: uid,
+            targetId: peerId,
+            description: peerState.pc.localDescription,
+          },
+        })
+      } catch (err) {
+        console.warn('WebRTC offer initiate note:', err)
+      } finally {
+        peerState.makingOffer = false
+      }
+    },
+    [getOrCreatePeerConnection]
+  )
+
+  // 3. Main Voice Room Lifecycle (Presence-backed discovery + non-blocking mic setup)
+  useEffect(() => {
+    if (!isEnabled || !roomId || !userId) {
+      setVoiceStatus('idle')
+      return
+    }
+
+    mountedRef.current = true
+    setVoiceStatus('connecting')
+
     const supabase = createClient()
     const channelName = `live_webrtc_room_${roomId}`
     const channel = supabase.channel(channelName, {
-      config: { broadcast: { self: false } },
+      config: {
+        broadcast: { self: false },
+        presence: { key: userId },
+      },
     })
     channelRef.current = channel
 
-    // Fetch latest ICE servers + initialize local audio, then subscribe
+    // Unlock audio automatically on ANY click/tap inside the window while in a live call
+    const handleGlobalGesture = () => {
+      unlockAudio()
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', handleGlobalGesture, { passive: true })
+    }
+
+    let reconnectWatchdog: ReturnType<typeof setInterval> | null = null
+
     const initRoom = async () => {
+      // 1. Fetch fresh ICE servers (STUN + TURN if configured)
       try {
         const res = await fetch('/api/webrtc/ice-servers')
         const data = await res.json()
@@ -398,124 +589,163 @@ export function useWebRTCAudio({
         }
       } catch {}
 
-      await setupLocalAudio(false)
-      if (!isMounted) return
-      setIsInitialized(true)
+      if (!mountedRef.current) return
 
+      // 2. Start mic request in parallel — NEVER block signaling subscription on the browser mic prompt!
+      setupLocalAudio(startUnmutedRef.current).catch(() => {})
+
+      const connectPresentPeers = (forceReset = false) => {
+        const state = channel.presenceState() as Record<string, any[]>
+        const otherPeerIds = Object.keys(state).filter((id) => id && id !== userId)
+        if (otherPeerIds.length === 0) {
+          if (peerConnectionsRef.current.size === 0) setVoiceStatus('waiting')
+          return
+        }
+        otherPeerIds.forEach((peerId) => {
+          const existing = peerConnectionsRef.current.get(peerId)
+          const needsConnect =
+            forceReset ||
+            !existing ||
+            existing.pc.connectionState === 'failed' ||
+            existing.pc.connectionState === 'closed' ||
+            existing.pc.connectionState === 'disconnected'
+          if (needsConnect) {
+            if (userId < peerId) {
+              initiateOfferIfLeader(peerId, forceReset)
+            } else {
+              // Ensure our receiver peerConnection is ready & nudge leader
+              getOrCreatePeerConnection(peerId, forceReset)
+              channel.send({
+                type: 'broadcast',
+                event: 'peer_ready',
+                payload: { senderId: userId, targetId: peerId },
+              })
+            }
+          }
+        })
+      }
+
+      // 3. Wire Presence + Perfect Negotiation signaling handlers
       channel
-        .on('broadcast', { event: 'peer_join' }, async ({ payload }) => {
-          if (!payload || payload.senderId === userId) return
-          const peerId = payload.senderId
-          // Reply with peer_ack so both sides always see each other even on simultaneous joins
-          channel.send({
-            type: 'broadcast',
-            event: 'peer_ack',
-            payload: { senderId: userId, targetId: peerId, userName },
-          })
-          // Deterministic initiator (smaller userId sends offer — avoids SDP glare)
-          if (userId < peerId) {
-            createPeerConnection(peerId, true)
+        .on('presence', { event: 'sync' }, () => {
+          connectPresentPeers(false)
+        })
+        .on('presence', { event: 'join' }, ({ key }) => {
+          if (!key || key === userId) return
+          if (userId < key) {
+            initiateOfferIfLeader(key, true)
+          } else {
+            getOrCreatePeerConnection(key, true)
+            channel.send({
+              type: 'broadcast',
+              event: 'peer_ready',
+              payload: { senderId: userId, targetId: key },
+            })
           }
         })
-        .on('broadcast', { event: 'peer_ack' }, async ({ payload }) => {
-          if (!payload || payload.targetId !== userId || payload.senderId === userId) return
-          const peerId = payload.senderId
-          if (userId < peerId) {
-            createPeerConnection(peerId, true)
-          }
+        .on('presence', { event: 'leave' }, ({ key }) => {
+          if (!key || key === userId) return
+          destroyPeerConnection(key)
         })
-        .on('broadcast', { event: 'offer' }, async ({ payload }) => {
-          if (!payload || payload.targetId !== userId) return
-          const { senderId, sdp } = payload
-          const pc = createPeerConnection(senderId, false)
-          const peerState = peerConnectionsRef.current.get(senderId)
-          try {
-            await pc.setRemoteDescription(new RTCSessionDescription(sdp))
+        .on('broadcast', { event: 'peer_ready' }, ({ payload }) => {
+          if (!payload || payload.targetId !== userId || !payload.senderId) return
+          initiateOfferIfLeader(payload.senderId, false)
+        })
+        .on('broadcast', { event: 'peer_leave' }, ({ payload }) => {
+          if (!payload?.senderId || payload.senderId === userId) return
+          destroyPeerConnection(payload.senderId)
+        })
+        .on('broadcast', { event: 'description' }, async ({ payload }) => {
+          if (!payload || payload.targetId !== userId || !payload.description) return
+          const { senderId, description } = payload
+          const peerState = getOrCreatePeerConnection(senderId, false)
+          const { pc, isPolite } = peerState
 
-            // Flush any ICE candidates that arrived before the offer
-            if (peerState && peerState.pendingCandidates.length > 0) {
+          try {
+            const offerCollision =
+              description.type === 'offer' &&
+              (peerState.makingOffer || pc.signalingState !== 'stable')
+
+            peerState.ignoreOffer = !isPolite && offerCollision
+            if (peerState.ignoreOffer) return
+
+            if (offerCollision) {
+              await Promise.all([
+                pc.setLocalDescription({ type: 'rollback' }),
+                pc.setRemoteDescription(new RTCSessionDescription(description)),
+              ])
+            } else {
+              await pc.setRemoteDescription(new RTCSessionDescription(description))
+            }
+
+            // Flush queued ICE candidates now that remoteDescription is set
+            if (peerState.pendingCandidates.length > 0) {
               for (const cand of peerState.pendingCandidates) {
                 await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {})
               }
               peerState.pendingCandidates = []
             }
 
-            const answer = await pc.createAnswer()
-            await pc.setLocalDescription(answer)
-            channel.send({
-              type: 'broadcast',
-              event: 'answer',
-              payload: {
-                senderId: userId,
-                targetId: senderId,
-                sdp: pc.localDescription,
-              },
-            })
-          } catch (offerErr) {
-            console.error('Error handling offer:', offerErr)
-          }
-        })
-        .on('broadcast', { event: 'answer' }, async ({ payload }) => {
-          if (!payload || payload.targetId !== userId) return
-          const { senderId, sdp } = payload
-          const peerState = peerConnectionsRef.current.get(senderId)
-          if (peerState?.pc) {
-            try {
-              await peerState.pc.setRemoteDescription(new RTCSessionDescription(sdp))
-              if (peerState.pendingCandidates.length > 0) {
-                for (const cand of peerState.pendingCandidates) {
-                  await peerState.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {})
-                }
-                peerState.pendingCandidates = []
-              }
-            } catch (ansErr) {
-              console.error('Error handling answer:', ansErr)
+            if (description.type === 'offer') {
+              const answer = await pc.createAnswer()
+              await pc.setLocalDescription(answer)
+              channel.send({
+                type: 'broadcast',
+                event: 'description',
+                payload: {
+                  senderId: userId,
+                  targetId: senderId,
+                  description: pc.localDescription,
+                },
+              })
             }
+          } catch (descErr) {
+            console.warn('WebRTC description handling note:', descErr)
           }
         })
         .on('broadcast', { event: 'ice_candidate' }, async ({ payload }) => {
-          if (!payload || payload.targetId !== userId) return
+          if (!payload || payload.targetId !== userId || !payload.candidate) return
           const { senderId, candidate } = payload
-          if (!candidate) return
-          const peerState = peerConnectionsRef.current.get(senderId)
-          if (!peerState?.pc) return
+          const peerState = getOrCreatePeerConnection(senderId, false)
 
           if (peerState.pc.remoteDescription && peerState.pc.remoteDescription.type) {
             try {
               await peerState.pc.addIceCandidate(new RTCIceCandidate(candidate))
             } catch (iceErr) {
-              console.warn('ICE candidate addition error:', iceErr)
+              if (!peerState.ignoreOffer) {
+                console.warn('ICE candidate note:', iceErr)
+              }
             }
           } else {
             peerState.pendingCandidates.push(candidate)
           }
         })
         .on('broadcast', { event: 'mute_state' }, ({ payload }) => {
-          if (!payload) return
-          const { peerId, isMuted } = payload
-          setPeerMuteStates((prev) => ({ ...prev, [peerId]: isMuted }))
+          if (!payload?.peerId) return
+          setPeerMuteStates((prev) => ({ ...prev, [payload.peerId]: Boolean(payload.isMuted) }))
         })
         .on('broadcast', { event: 'speaking_state' }, ({ payload }) => {
-          if (!payload) return
-          const { peerId, isSpeaking } = payload
-          setSpeakingPeers((prev) => ({ ...prev, [peerId]: isSpeaking }))
-          onPeerSpeakingChangeRef.current?.(peerId, isSpeaking)
+          if (!payload?.peerId) return
+          const speaking = Boolean(payload.isSpeaking)
+          setSpeakingPeers((prev) => ({ ...prev, [payload.peerId]: speaking }))
+          onPeerSpeakingChangeRef.current?.(payload.peerId, speaking)
         })
-        .subscribe((status) => {
-          if (status === 'SUBSCRIBED') {
-            const announce = () => {
-              if (!isMounted || !channelRef.current) return
-              channel.send({
-                type: 'broadcast',
-                event: 'peer_join',
-                payload: { senderId: userId, userName },
+        .subscribe(async (status) => {
+          if (status === 'SUBSCRIBED' && mountedRef.current) {
+            setIsInitialized(true)
+            setVoiceStatus('waiting')
+            try {
+              await channel.track({
+                userId,
+                userName,
+                joinedAt: Date.now(),
               })
-            }
-            announce()
-            // Retry announce once after 2s in case peers subscribed simultaneously
-            setTimeout(() => {
-              if (peerConnectionsRef.current.size === 0) announce()
-            }, 2000)
+            } catch {}
+            // Watchdog every 4s: automatically heals any stalled/missed handshake
+            reconnectWatchdog = setInterval(() => {
+              if (!mountedRef.current) return
+              connectPresentPeers(false)
+            }, 4000)
           }
         })
     }
@@ -523,27 +753,38 @@ export function useWebRTCAudio({
     initRoom()
 
     return () => {
-      isMounted = false
+      mountedRef.current = false
+      if (reconnectWatchdog) clearInterval(reconnectWatchdog)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pointerdown', handleGlobalGesture)
+      }
+
       setIsInitialized(false)
       setActivePeers([])
       setSpeakingPeers({})
       setAudioBlocked(false)
+      setVoiceStatus('idle')
+
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current)
       if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
         audioContextRef.current.close().catch(() => {})
+        audioContextRef.current = null
       }
 
-      peerConnectionsRef.current.forEach(({ pc, audioElement }) => {
+      if (channelRef.current && userIdRef.current) {
         try {
-          audioElement.srcObject = null
-          audioElement.pause()
-          if (audioElement.parentNode) {
-            audioElement.parentNode.removeChild(audioElement)
-          }
-          pc.close()
+          channelRef.current.send({
+            type: 'broadcast',
+            event: 'peer_leave',
+            payload: { senderId: userIdRef.current },
+          })
+          channelRef.current.untrack()
         } catch {}
-      })
-      peerConnectionsRef.current.clear()
+      }
+
+      for (const peerId of Array.from(peerConnectionsRef.current.keys())) {
+        destroyPeerConnection(peerId)
+      }
 
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((track) => track.stop())
@@ -556,21 +797,27 @@ export function useWebRTCAudio({
         channelRef.current = null
       }
     }
-  }, [isEnabled, roomId, userId, userName, setupLocalAudio, createPeerConnection])
+  }, [
+    isEnabled,
+    roomId,
+    userId,
+    userName,
+    setupLocalAudio,
+    getOrCreatePeerConnection,
+    initiateOfferIfLeader,
+    destroyPeerConnection,
+    unlockAudio,
+  ])
 
-  // 5. Toggle Local Microphone Mute / Unmute (also unlocks iOS remote audio on user tap!)
+  // 4. Toggle Local Microphone Mute / Unmute (instant, also unlocks remote audio)
   const toggleMic = useCallback(async () => {
     try {
       await unlockAudio()
 
       let stream = localStreamRef.current
-      if (!stream || stream.getAudioTracks().length === 0 || stream.getAudioTracks()[0].readyState === 'ended') {
+      if (!stream || !stream.getAudioTracks().some((t) => t.readyState === 'live')) {
         stream = await setupLocalAudio(true)
-        if (stream) {
-          setIsMicMuted(false)
-          return true
-        }
-        return false
+        return Boolean(stream)
       }
 
       const audioTrack = stream.getAudioTracks()[0]
@@ -595,7 +842,7 @@ export function useWebRTCAudio({
     }
   }, [setupLocalAudio, unlockAudio])
 
-  // 6. Toggle Speaker (Mute / Unmute incoming peer voice & unlock iOS audio)
+  // 5. Toggle Speaker (Mute / Unmute incoming peer voice & unlock iOS audio)
   const toggleSpeaker = useCallback(() => {
     const nextSpeakerMuted = !isSpeakerMutedRef.current
     isSpeakerMutedRef.current = nextSpeakerMuted
@@ -603,21 +850,20 @@ export function useWebRTCAudio({
     peerConnectionsRef.current.forEach(({ audioElement }) => {
       audioElement.muted = nextSpeakerMuted
       if (!nextSpeakerMuted && audioElement.srcObject) {
-        audioElement.play().then(
-          () => setAudioBlocked(false),
-          () => setAudioBlocked(true)
-        )
+        tryPlayAudioElement(audioElement)
       }
     })
     return nextSpeakerMuted
-  }, [])
+  }, [tryPlayAudioElement])
 
   return {
     isMicMuted,
     isSpeakerMuted,
     isSelfSpeaking,
     hasMicPermission,
+    micErrorReason,
     isInitialized,
+    voiceStatus,
     activePeers,
     speakingPeers,
     peerMuteStates,

@@ -94,12 +94,13 @@ export async function POST(req: NextRequest) {
 
       lastError = e1
 
-      // Tier 2: Baseline insert
+      // Tier 2: Baseline insert (ALWAYS preserves is_anonymous!)
       const { data: t2, error: e2 } = await (supabase.from('square_posts') as any)
         .insert({
           user_id: user.id,
           content: combinedContent,
           post_type: pType,
+          is_anonymous: Boolean(isAnonymous),
           verse_reference: scriptureReference || null,
           created_at: new Date().toISOString(),
         })
@@ -114,12 +115,13 @@ export async function POST(req: NextRequest) {
       lastError = e2
     }
 
-    // Tier 3: Minimal fallback if constraint failed on post_type
+    // Tier 3: Minimal fallback if constraint failed on post_type (ALWAYS preserves is_anonymous!)
     if (!createdPost) {
       const { data: t3, error: e3 } = await (supabase.from('square_posts') as any)
         .insert({
           user_id: user.id,
           content: combinedContent,
+          is_anonymous: Boolean(isAnonymous),
           created_at: new Date().toISOString(),
         })
         .select('*')
@@ -132,10 +134,10 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 4. Fetch and self-heal author profile details
+    // 4. Fetch author profile details (using real profiles columns)
     const { data: profile } = await (supabase
       .from('profiles') as any)
-      .select('id, display_name, full_name, username, avatar_url, church, email')
+      .select('id, display_name, username, avatar_url, church')
       .eq('id', user.id)
       .maybeSingle()
 

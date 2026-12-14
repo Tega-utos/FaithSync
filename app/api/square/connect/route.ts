@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { dispatchServerNotification } from '@/lib/notifications/pushDispatcher'
+import { resolveSenderDisplayName } from '@/lib/buddies/chatServer'
 
 async function getAuthenticatedUser(req: NextRequest | Request, supabase: any) {
   const authHeader = req.headers.get('Authorization') || req.headers.get('authorization')
@@ -263,23 +265,21 @@ export async function POST(req: NextRequest) {
         })
       }
 
-      // Dispatch alert notification
-      const { data: senderProf } = await (supabase
-        .from('profiles') as any)
-        .select('display_name, full_name')
-        .eq('id', user.id)
-        .maybeSingle()
+      // Dispatch alert notification (in-app + Web Push)
+      const senderName = await resolveSenderDisplayName(supabase, user)
 
-      const senderName = senderProf?.display_name || senderProf?.full_name || user.user_metadata?.full_name || 'A Believer'
-
-      await (supabase.from('notifications') as any).insert({
-        user_id: targetUserId,
-        sender_id: user.id,
+      await dispatchServerNotification({
+        supabase,
+        senderId: user.id,
+        senderName,
+        targetUserIds: [targetUserId],
         type: 'square_connect_request',
         title: `${senderName} wants to connect`,
-        text: message ? `"${message.slice(0, 80)}"` : 'Sent a 3-Day Intercession request from Community Square.',
-        route_url: '/sync',
-        created_at: new Date().toISOString(),
+        message: message
+          ? `${senderName}: "${message.slice(0, 80)}"`
+          : `${senderName} sent a 3-Day Intercession request from Community Square.`,
+        url: '/square',
+        icon: 'hands_praying',
       })
 
       return NextResponse.json({
@@ -326,22 +326,18 @@ export async function POST(req: NextRequest) {
       const partnerId = updated.user_id === user.id ? updated.buddy_id : updated.user_id
 
       // Notify requester
-      const { data: approverProf } = await (supabase
-        .from('profiles') as any)
-        .select('display_name, full_name')
-        .eq('id', user.id)
-        .maybeSingle()
+      const approverName = await resolveSenderDisplayName(supabase, user)
 
-      const approverName = approverProf?.display_name || approverProf?.full_name || user.user_metadata?.full_name || 'A Believer'
-
-      await (supabase.from('notifications') as any).insert({
-        user_id: partnerId,
-        sender_id: user.id,
+      await dispatchServerNotification({
+        supabase,
+        senderId: user.id,
+        senderName: approverName,
+        targetUserIds: [partnerId],
         type: 'square_connect_accepted',
         title: 'Intercession Fellowship Accepted',
-        text: `${approverName} accepted your 3-Day Intercession window!`,
-        route_url: `/buddy-chat/${user.id}?type=square`,
-        created_at: new Date().toISOString(),
+        message: `${approverName} accepted your 3-Day Intercession window!`,
+        url: `/buddy-chat/${user.id}?type=square`,
+        icon: 'hands_praying',
       })
 
       return NextResponse.json({
@@ -409,23 +405,19 @@ export async function POST(req: NextRequest) {
 
       const finalPartnerId = targetPartnerId || (upgraded.user_id === user.id ? upgraded.buddy_id : upgraded.user_id)
 
-      // Notify partner
-      const { data: myProf } = await (supabase
-        .from('profiles') as any)
-        .select('display_name, full_name')
-        .eq('id', user.id)
-        .maybeSingle()
+      // Notify partner (in-app + Web Push)
+      const myName = await resolveSenderDisplayName(supabase, user)
 
-      const myName = myProf?.display_name || myProf?.full_name || 'Your Partner'
-
-      await (supabase.from('notifications') as any).insert({
-        user_id: finalPartnerId,
-        sender_id: user.id,
+      await dispatchServerNotification({
+        supabase,
+        senderId: user.id,
+        senderName: myName,
+        targetUserIds: [finalPartnerId],
         type: 'buddy_upgraded',
         title: 'Permanent Buddy Partnership Sealed!',
-        text: `${myName} upgraded your fellowship into a permanent Accountability Partnership.`,
-        route_url: `/buddy-chat/${user.id}`,
-        created_at: new Date().toISOString(),
+        message: `${myName} upgraded your fellowship into a permanent Accountability Partnership.`,
+        url: `/buddy-chat/${user.id}`,
+        icon: 'sparkle',
       })
 
       return NextResponse.json({

@@ -7,6 +7,7 @@ import { Bell, Fire } from '@phosphor-icons/react'
 import { createClient } from '@/lib/supabase/client'
 import { useTimer } from '@/context/TimerContext'
 import { NotificationDropdown } from '@/components/notifications/NotificationDropdown'
+import { matchesNotificationScope, isNotificationRead } from '@/lib/notifications/scopes'
 import { shouldShowAppShell } from '@/lib/navigation/shellVisibility'
 import { Logo } from '@/components/Logo'
 import { calculateUserStreak } from '@/lib/utils/streak'
@@ -36,13 +37,17 @@ export function Header() {
         const realStreak = await calculateUserStreak(currentUser.id, supabase)
         setStreak(realStreak || 0)
 
-        // Fetch unread notification count
-        const { count } = await supabase
+        // Fetch unread dashboard/sync notification count (excluding Community Square)
+        const { data: unreadRows } = await supabase
           .from('notifications')
-          .select('*', { count: 'exact', head: true })
+          .select('*')
           .eq('user_id', currentUser.id)
-          .eq('read', false)
-        setUnreadCount(count || 0)
+          .order('created_at', { ascending: false })
+          .limit(60)
+        const dashboardUnread = (unreadRows || []).filter(
+          (n: any) => !isNotificationRead(n) && matchesNotificationScope(n, 'dashboard')
+        ).length
+        setUnreadCount(dashboardUnread)
       }
     }
 
@@ -198,6 +203,7 @@ export function Header() {
 
             {/* Floating Notification Dropdown Panel */}
             <NotificationDropdown
+              scope="dashboard"
               isOpen={isNotificationsOpen}
               onClose={() => setIsNotificationsOpen(false)}
               onUnreadCountChange={setUnreadCount}

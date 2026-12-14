@@ -22,6 +22,7 @@ import { Logo } from '@/components/Logo'
 import { calculateUserStreak } from '@/lib/utils/streak'
 import { ThemeToggle } from '@/components/theme/ThemeToggle'
 import { NotificationDropdown } from '@/components/notifications/NotificationDropdown'
+import { matchesNotificationScope, isNotificationRead } from '@/lib/notifications/scopes'
 
 import useSWR from 'swr'
 
@@ -48,16 +49,20 @@ async function fetchSidebarUserData(): Promise<SidebarUserData> {
   }
 
   const realStreak = await calculateUserStreak(currentUser.id, supabase)
-  const { count } = await supabase
+  const { data: unreadRows } = await supabase
     .from('notifications')
-    .select('*', { count: 'exact', head: true })
+    .select('*')
     .eq('user_id', currentUser.id)
-    .eq('read', false)
+    .order('created_at', { ascending: false })
+    .limit(60)
+  const dashboardUnread = (unreadRows || []).filter(
+    (n: any) => !isNotificationRead(n) && matchesNotificationScope(n, 'dashboard')
+  ).length
 
   return {
     user: currentUser,
     streak: realStreak || 0,
-    unreadCount: count || 0,
+    unreadCount: dashboardUnread,
   }
 }
 
@@ -85,12 +90,16 @@ export function SidebarNav() {
         const realStreak = await calculateUserStreak(currentUser.id, supabase)
         setStreak(realStreak || 0)
 
-        const { count } = await supabase
+        const { data: unreadRows } = await supabase
           .from('notifications')
-          .select('*', { count: 'exact', head: true })
+          .select('*')
           .eq('user_id', currentUser.id)
-          .eq('read', false)
-        setUnreadCount(count || 0)
+          .order('created_at', { ascending: false })
+          .limit(60)
+        const dashboardUnread = (unreadRows || []).filter(
+          (n: any) => !isNotificationRead(n) && matchesNotificationScope(n, 'dashboard')
+        ).length
+        setUnreadCount(dashboardUnread)
       }
       setLoading(false)
     }
@@ -301,9 +310,10 @@ export function SidebarNav() {
             </button>
 
             <NotificationDropdown
+              scope="dashboard"
               isOpen={isNotificationsOpen}
               onClose={() => setIsNotificationsOpen(false)}
-              onUpdateCount={(count) => setUnreadCount(count)}
+              onUnreadCountChange={(count) => setUnreadCount(count)}
             />
           </div>
         </div>

@@ -1,5 +1,16 @@
 import { NextResponse, NextRequest } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { dispatchServerNotification } from '@/lib/notifications/pushDispatcher'
+import { resolveSenderDisplayName } from '@/lib/buddies/chatServer'
+
+const REACTION_LABELS: Record<string, string> = {
+  amen: 'Amen 🙏',
+  fire: 'Spirit 🔥',
+  heart: 'Love ❤️',
+  praise: 'Praise ✨',
+  peace: 'Peace ☀️',
+  light: 'Insight 💡',
+}
 
 async function getAuthenticatedUser(req: NextRequest | Request, supabase: any) {
   const authHeader = req.headers.get('Authorization') || req.headers.get('authorization')
@@ -72,6 +83,32 @@ export async function POST(req: NextRequest) {
     if (insertError) {
       console.warn('Square reaction insert error:', insertError)
       throw insertError
+    }
+
+    // Notify post author in their Square notification bell (if reacting to someone else's post)
+    try {
+      const { data: postRow } = await (supabase.from('square_posts') as any)
+        .select('user_id, content')
+        .eq('id', postId)
+        .maybeSingle()
+
+      if (postRow?.user_id && postRow.user_id !== user.id) {
+        const senderName = await resolveSenderDisplayName(supabase, user)
+        const label = REACTION_LABELS[reactionType] || reactionType
+        await dispatchServerNotification({
+          supabase,
+          senderId: user.id,
+          senderName,
+          targetUserIds: [postRow.user_id],
+          type: 'square_reaction',
+          title: 'Community Square',
+          message: `${senderName} reacted ${label} to your Square post`,
+          url: '/square',
+          icon: 'reaction',
+        })
+      }
+    } catch (notifErr) {
+      console.warn('Square reaction notification note:', notifErr)
     }
 
     return NextResponse.json({

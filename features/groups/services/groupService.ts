@@ -468,13 +468,16 @@ export async function sendGroupMessage(
       }),
     })
 
-    if (res.ok) {
-      const data = await res.json()
-      if (data.message) {
-        finalMsg = data.message
-      }
+    const data = await res.json().catch(() => ({}))
+    if (res.ok && data.message) {
+      finalMsg = data.message
+    } else if (res.status >= 400 && res.status < 500) {
+      throw new Error(data.error || 'Unable to send group message.')
     }
-  } catch (apiErr) {
+  } catch (apiErr: any) {
+    if (apiErr instanceof Error && apiErr.message && !apiErr.message.includes('fetch')) {
+      throw apiErr
+    }
     console.warn('Group message API route note:', apiErr)
   }
 
