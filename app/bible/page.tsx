@@ -645,14 +645,15 @@ export default function BiblePage() {
             <button
               type="button"
               onClick={() => setIsMusicPlayerOpen((prev) => !prev)}
-              className={`p-1.5 rounded-xl border transition-all cursor-pointer ${
+              className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
                 isMusicPlayerOpen
                   ? 'bg-[#FBBF24]/20 border-[#FBBF24] text-[#B38F24] dark:text-[#FBBF24]'
-                  : 'bg-surface border-border text-text-secondary hover:text-text-primary hover:border-[#FBBF24]/60'
+                  : 'bg-surface border-border text-text-primary hover:border-[#FBBF24]/60'
               }`}
               title="Study Music (YouTube Music / Spotify)"
             >
-              <MusicNotes size={16} weight={isMusicPlayerOpen ? 'fill' : 'bold'} />
+              <MusicNotes size={15} weight={isMusicPlayerOpen ? 'fill' : 'bold'} className="text-[#FBBF24]" />
+              <span>Music</span>
             </button>
 
             {isStudyTimerActive ? (
