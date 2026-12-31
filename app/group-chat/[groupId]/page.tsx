@@ -148,6 +148,7 @@ export default function GroupChatPage() {
   const [messages, setMessages] = useState<GroupChatMessage[]>([])
   const [inputContent, setInputContent] = useState('')
   const [isScripturePickerOpen, setIsScripturePickerOpen] = useState(false)
+  const [isPickingStudyPassage, setIsPickingStudyPassage] = useState(false)
 
   // Header Three-Dots Menu & Modals
   const [isMenuOpen, setIsMenuOpen] = useState(false)
@@ -701,10 +702,16 @@ export default function GroupChatPage() {
     }
   }
 
-  // Handle Scripture Picker Selection for Group
+  // Handle Scripture Picker Selection for Group (supports Study Passage selection AND direct chat share)
   const handleSelectScripture = async (selection: ScriptureSelection) => {
     if (!currentUser) return
     setIsScripturePickerOpen(false)
+
+    if (isPickingStudyPassage) {
+      setIsPickingStudyPassage(false)
+      setStudyPassage(selection.reference)
+      return
+    }
 
     let finalVerseText = selection.verseText || selection.text || ''
     if (!finalVerseText) {
@@ -2034,22 +2041,30 @@ export default function GroupChatPage() {
                 </div>
               )}
 
-              {/* 3. Study Mode Passage Input & Preset Chips */}
+              {/* 3. Study Mode Passage Selector (Select from In-App Bible or type) */}
               {inviteDiscipline === 'study' && (
-                <div className="space-y-2 p-3.5 bg-card border border-border rounded-2xl shadow-xs">
-                  <div className="flex items-center justify-between">
+                <div className="space-y-2.5 p-3.5 bg-card border border-border rounded-2xl shadow-xs">
+                  <div className="flex items-center justify-between gap-2">
                     <label className="text-[11px] font-bold text-text-secondary uppercase tracking-wider block">
                       Scripture Study Passage
                     </label>
-                    <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 dark:bg-emerald-950/30 px-2 py-0.5 rounded-md">
-                      In-App Bible Ready
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsPickingStudyPassage(true)
+                        setIsScripturePickerOpen(true)
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[#FBBF24] text-[#1A1610] hover:bg-[#f5b318] text-[10px] font-black flex items-center gap-1 shadow-xs active:scale-95 transition-all cursor-pointer"
+                    >
+                      <BookOpen size={12} weight="bold" />
+                      <span>Select from Bible</span>
+                    </button>
                   </div>
                   <input
                     type="text"
                     value={studyPassage}
                     onChange={(e) => setStudyPassage(e.target.value)}
-                    placeholder="Optional: enter any passage you want to study"
+                    placeholder="Optional: pick from Bible above or type (e.g. Romans 8)"
                     className="w-full px-3.5 py-2.5 bg-surface border border-border rounded-xl text-xs text-text-primary focus:outline-none focus:border-[#FBBF24] font-medium"
                   />
                 </div>
@@ -2576,7 +2591,7 @@ export default function GroupChatPage() {
                   <button
                     type="button"
                     onClick={() => setIsBibleReaderOpen(true)}
-                    className="w-full py-3 px-4 rounded-2xl bg-[#FBBF24] text-text-primary hover:bg-[#f5b81b] active:scale-95 transition-all font-black text-xs flex items-center justify-center gap-2 shadow-lg shadow-[#FBBF24]/20 cursor-pointer"
+                    className="w-full py-3 px-4 rounded-2xl bg-[#FBBF24] text-[#1A1610] hover:bg-[#f5b81b] active:scale-95 transition-all font-black text-xs flex items-center justify-center gap-2 shadow-lg shadow-[#FBBF24]/20 cursor-pointer"
                   >
                     <BookOpen size={18} weight="bold" />
                     <span>Open In-App Bible Reader</span>

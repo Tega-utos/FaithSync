@@ -16,6 +16,7 @@ import {
   getVerse,
   BIBLE_VERSIONS,
   ScriptureChapterResult,
+  getUserPreferredBibleVersion,
 } from '@/lib/scripture'
 
 export interface LiveSessionBibleReaderProps {
@@ -124,7 +125,7 @@ export function LiveSessionBibleReader({
   const [selectedBook, setSelectedBook] = useState<string>(initialParsed.book)
   const [selectedChapter, setSelectedChapter] = useState<number>(initialParsed.chapter)
   const [searchInput, setSearchInput] = useState<string>('')
-  const [selectedVersion, setSelectedVersion] = useState<string>('web')
+  const [selectedVersion, setSelectedVersion] = useState<string>(() => getUserPreferredBibleVersion() || 'web')
   const [fontSize, setFontSize] = useState<'sm' | 'base' | 'lg'>('base')
   const [chapterData, setChapterData] = useState<ScriptureChapterResult | null>(null)
   const [loading, setLoading] = useState<boolean>(false)
@@ -207,7 +208,7 @@ export function LiveSessionBibleReader({
   }
 
   return (
-    <div className="fixed inset-0 z-60 flex items-end sm:items-center justify-center bg-black/65 backdrop-blur-md p-0 sm:p-4 animate-in fade-in">
+    <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center bg-black/65 backdrop-blur-md p-0 sm:p-4 animate-in fade-in">
       <div className="relative w-full max-w-2xl bg-surface border border-border rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col max-h-[90vh] h-full animate-in slide-in-from-bottom-6 duration-300">
         {/* Top Header */}
         <div className="flex items-center justify-between p-4 border-b border-border shrink-0 bg-card rounded-t-3xl">
