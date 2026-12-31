@@ -187,6 +187,7 @@ export default function DateSessionsPage() {
   const prayerMins = Math.floor(totalPrayerSecs / 60)
   const studyMins = Math.floor(totalStudySecs / 60)
   const isComplete = prayerMins >= dayTarget.prayerTarget && studyMins >= dayTarget.studyTarget
+  const isToday = dateParam === getLocalDateKey()
 
   return (
     <div className="command-center-container px-4 sm:px-6 pt-3 pb-28 space-y-5">
@@ -221,9 +222,13 @@ export default function DateSessionsPage() {
           <span className="px-2.5 py-1 rounded-full bg-[#ECFCCB] text-[#15803D] dark:bg-emerald-950/40 dark:text-emerald-300 dark:border dark:border-emerald-700/30 text-[11px] font-black inline-flex items-center gap-1 shadow-2xs">
             <Check size={12} weight="bold" /> Complete
           </span>
-        ) : totalPrayerSecs > 0 || totalStudySecs > 0 ? (
+        ) : (totalPrayerSecs > 0 || totalStudySecs > 0) && isToday ? (
           <span className="px-2.5 py-1 rounded-full bg-[#EFF6FF] text-[#2563EB] dark:bg-blue-950/40 dark:text-blue-300 dark:border dark:border-blue-700/30 text-[11px] font-bold inline-block">
             In Progress
+          </span>
+        ) : totalPrayerSecs > 0 || totalStudySecs > 0 ? (
+          <span className="px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300 dark:border dark:border-amber-700/30 text-[11px] font-bold inline-block">
+            Incomplete
           </span>
         ) : (
           <span className="px-2.5 py-1 rounded-full bg-[#FEF2F2] text-[#DC2626] dark:bg-rose-950/40 dark:text-rose-300 dark:border dark:border-rose-700/30 text-[11px] font-bold inline-block opacity-75">

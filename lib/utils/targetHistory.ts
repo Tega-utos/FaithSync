@@ -61,77 +61,25 @@ export function getTargetsForDate(
       defaultStudy
     ) || 15
 
-  // TODAY (or future): ALWAYS honor the user's active configured targets — never shrink to 15m from a session or old lock
+  // TODAY (or future): ALWAYS honor the user's active configured targets
   if (!isPastDay) {
     return { prayerTarget: currentPrayer, studyTarget: currentStudy, isFixed: false }
   }
 
   if (!prefs) {
-    if (dayMetrics && (dayMetrics.recordedPrayerTarget || dayMetrics.recordedStudyTarget)) {
-      const pT = dayMetrics.recordedPrayerTarget || defaultPrayer
-      const sT = dayMetrics.recordedStudyTarget || defaultStudy
-      return { prayerTarget: pT, studyTarget: sT, isFixed: true }
-    }
-    return { prayerTarget: defaultPrayer, studyTarget: defaultStudy, isFixed: true }
+    return { prayerTarget: currentPrayer, studyTarget: currentStudy, isFixed: true }
   }
 
-  // 1. Check permanently locked/recorded PAST day target (daily_targets, completed_dates, or daily_targets_history)
-  const lockedRecord =
-    prefs.daily_targets?.[dateKey] ||
-    prefs.dailyTargets?.[dateKey] ||
-    prefs.completed_dates?.[dateKey] ||
-    prefs.completedDates?.[dateKey] ||
-    prefs.daily_targets_history?.[dateKey]
-
-  if (lockedRecord) {
-    return {
-      prayerTarget: lockedRecord.prayerTarget || defaultPrayer,
-      studyTarget: lockedRecord.studyTarget || defaultStudy,
-      isFixed: true,
-    }
-  }
-
-  // 2. Check if sessions on this day had explicit targets recorded at session time
-  if (dayMetrics && (dayMetrics.recordedPrayerTarget || dayMetrics.recordedStudyTarget)) {
-    const pMins = dayMetrics.prayerMins || 0
-    const sMins = dayMetrics.studyMins || 0
-    const recPrayer = dayMetrics.recordedPrayerTarget || defaultPrayer
-    const recStudy = dayMetrics.recordedStudyTarget || defaultStudy
-
-    const prayerMetAtSessionTarget =
-      recPrayer > 0 && (dayMetrics.hasCompletedPrayerSession || pMins >= recPrayer)
-    const studyMetAtSessionTarget =
-      recStudy > 0 && (dayMetrics.hasCompletedStudySession || sMins >= recStudy)
-
-    if (prayerMetAtSessionTarget && studyMetAtSessionTarget) {
-      return {
-        prayerTarget: recPrayer,
-        studyTarget: recStudy,
-        isFixed: true,
-      }
-    }
-
-    if (isPastDay) {
-      return {
-        prayerTarget: recPrayer,
-        studyTarget: recStudy,
-        isFixed: true,
-      }
-    }
-  }
-
-  // 3. Check timeline target history (entries with effectiveFrom)
+  // 1. Check timeline target history first (authoritative configured daily target in effect on dateKey)
   const history: TargetEntry[] = prefs.target_history || prefs.targetHistory || []
   if (history.length > 0) {
-    // Sort ascending by date
     const sorted = [...history].sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom))
 
-    // If date is earlier than the earliest entry, it used the baseline/earliest target
     if (dateKey < sorted[0].effectiveFrom) {
       return {
-        prayerTarget: sorted[0].prayerTarget || defaultPrayer,
-        studyTarget: sorted[0].studyTarget || defaultStudy,
-        isFixed: isPastDay,
+        prayerTarget: sorted[0].prayerTarget || currentPrayer,
+        studyTarget: sorted[0].studyTarget || currentStudy,
+        isFixed: true,
       }
     }
 
@@ -146,34 +94,36 @@ export function getTargetsForDate(
 
     if (activeEntry) {
       return {
-        prayerTarget: activeEntry.prayerTarget || defaultPrayer,
-        studyTarget: activeEntry.studyTarget || defaultStudy,
-        isFixed: isPastDay,
+        prayerTarget: activeEntry.prayerTarget || currentPrayer,
+        studyTarget: activeEntry.studyTarget || currentStudy,
+        isFixed: true,
       }
     }
   }
 
-  // 4. Fallback for past days: preserve baseline target (e.g. 15m), never retroactively apply new target
-  if (isPastDay) {
+  // 2. Check explicitly locked daily targets for that past day (never overridden by individual short session timers!)
+  const lockedRecord =
+    prefs.daily_targets?.[dateKey] ||
+    prefs.dailyTargets?.[dateKey] ||
+    prefs.completed_dates?.[dateKey] ||
+    prefs.completedDates?.[dateKey] ||
+    prefs.daily_targets_history?.[dateKey]
+
+  if (lockedRecord && lockedRecord.prayerTarget && lockedRecord.studyTarget) {
     return {
-      prayerTarget: defaultPrayer,
-      studyTarget: defaultStudy,
+      prayerTarget: lockedRecord.prayerTarget,
+      studyTarget: lockedRecord.studyTarget,
       isFixed: true,
     }
   }
 
-  // 5. Active target for today or future days from current preferences
-  const pTarget =
-    prefs.prayerTarget ||
-    prefs.targets?.prayer ||
-    defaultPrayer
-  const sTarget =
-    prefs.studyTarget ||
-    prefs.wordTarget ||
-    prefs.targets?.study ||
-    defaultStudy
-
-  return { prayerTarget: pTarget, studyTarget: sTarget, isFixed: false }
+  // 3. Fallback for past days with no separate target_history: use the user's configured daily targets
+  // (NEVER shrink to 15m from a single short session's target_duration_seconds)
+  return {
+    prayerTarget: currentPrayer,
+    studyTarget: currentStudy,
+    isFixed: true,
+  }
 }
 
 /**
