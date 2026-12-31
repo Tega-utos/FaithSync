@@ -21,6 +21,9 @@ export function shouldShowAppShell(pathname: string | null): boolean {
     '/forgot-password',
     '/reset-password',
     '/onboarding',
+    '/privacy',
+    '/terms',
+    '/guidelines',
   ]
 
   if (preAuthRoutes.includes(normalizedPath)) {
