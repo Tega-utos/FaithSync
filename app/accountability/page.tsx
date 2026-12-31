@@ -367,20 +367,20 @@ export default function AccountabilityPage() {
             </Link>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 gap-4">
             {buddies.map((buddy) => {
               const isNudged = nudgedState[buddy.id]
 
               return (
                 <div
                   key={buddy.id}
-                  className="faith-card p-4 sm:p-5 space-y-4 hover:border-[#FBBF24]/40 dark:border-amber-500/30 transition-colors"
+                  className="faith-card p-4 sm:p-5 space-y-4 overflow-hidden hover:border-[#FBBF24]/40 dark:border-amber-500/30 transition-colors"
                 >
                   {/* Top Row */}
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                      <div className="relative">
-                        <div className="w-12 h-12 rounded-full bg-[#0E0E0E] dark:bg-white/90 text-white dark:text-[#0E0E0E] font-black text-sm flex items-center justify-center shadow-sm">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="relative shrink-0">
+                        <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-[#0E0E0E] dark:bg-white/90 text-white dark:text-[#0E0E0E] font-black text-sm flex items-center justify-center shadow-sm">
                           {buddy.initial}
                         </div>
                         {buddy.isActiveNow && (
@@ -388,16 +388,16 @@ export default function AccountabilityPage() {
                         )}
                       </div>
 
-                      <div className="space-y-0.5">
-                        <h3 className="text-sm font-bold text-text-primary">{buddy.name}</h3>
-                        <p className="text-[11px] text-text-secondary">
+                      <div className="space-y-0.5 min-w-0 flex-1">
+                        <h3 className="text-sm font-bold text-text-primary truncate">{buddy.name}</h3>
+                        <p className="text-[11px] text-text-secondary truncate">
                           {buddy.liveStatus}{buddy.church ? ` • ${buddy.church}` : ''}
                         </p>
                       </div>
                     </div>
 
-                    <div className="px-2.5 py-1 rounded-full bg-[#EBF3EE] dark:bg-emerald-950/30 border border-[#234537]/25 dark:border-emerald-700/30 flex items-center gap-1 shadow-2xs">
-                      <Fire size={14} weight="fill" className="text-[#234537] dark:text-emerald-400" />
+                    <div className="px-2.5 py-1 rounded-full bg-[#EBF3EE] dark:bg-emerald-950/30 border border-[#234537]/25 dark:border-emerald-700/30 flex items-center gap-1 shadow-2xs shrink-0 whitespace-nowrap">
+                      <Fire size={14} weight="fill" className="text-[#234537] dark:text-emerald-400 shrink-0" />
                       <span className="text-xs font-mono font-bold text-[#234537] dark:text-emerald-400">
                         {buddy.streakCount} {buddy.streakCount === 1 ? 'day' : 'days'}
                       </span>
@@ -410,38 +410,38 @@ export default function AccountabilityPage() {
                       Today&apos;s Checklist
                     </span>
 
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="p-2 rounded-xl bg-card border border-border flex items-center justify-between">
-                        <span className="font-bold text-text-primary flex items-center gap-1.5">
-                          <HandsPraying size={14} weight="fill" className="text-[#FBBF24]" />
-                          <span>Prayer</span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                      <div className="p-2.5 rounded-xl bg-card border border-border flex items-center justify-between gap-2 min-w-0">
+                        <span className="font-bold text-text-primary flex items-center gap-1.5 min-w-0">
+                          <HandsPraying size={14} weight="fill" className="text-[#FBBF24] shrink-0" />
+                          <span className="truncate">Prayer</span>
                         </span>
                         {buddy.prayerDone ? (
-                          <span className="flex items-center gap-1 text-emerald-700 font-bold text-[11px]">
-                            <CheckCircle size={14} weight="fill" className="text-emerald-600" />
+                          <span className="flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-bold text-[11px] shrink-0 whitespace-nowrap">
+                            <CheckCircle size={14} weight="fill" className="text-emerald-600 dark:text-emerald-400 shrink-0" />
                             <span>Done</span>
                           </span>
                         ) : (
-                          <span className="flex items-center gap-1 text-text-muted font-medium text-[11px]">
-                            <Circle size={14} className="text-text-muted" />
+                          <span className="flex items-center gap-1 text-text-muted font-medium text-[11px] shrink-0 whitespace-nowrap">
+                            <Circle size={14} className="text-text-muted shrink-0" />
                             <span>Pending</span>
                           </span>
                         )}
                       </div>
 
-                      <div className="p-2 rounded-xl bg-card border border-border flex items-center justify-between">
-                        <span className="font-bold text-text-primary flex items-center gap-1.5">
-                          <BookOpen size={14} className="text-[#FBBF24]" />
-                          <span>Study</span>
+                      <div className="p-2.5 rounded-xl bg-card border border-border flex items-center justify-between gap-2 min-w-0">
+                        <span className="font-bold text-text-primary flex items-center gap-1.5 min-w-0">
+                          <BookOpen size={14} className="text-[#FBBF24] shrink-0" />
+                          <span className="truncate">Study</span>
                         </span>
                         {buddy.studyDone ? (
-                          <span className="flex items-center gap-1 text-emerald-700 font-bold text-[11px]">
-                            <CheckCircle size={14} weight="fill" className="text-emerald-600" />
+                          <span className="flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-bold text-[11px] shrink-0 whitespace-nowrap">
+                            <CheckCircle size={14} weight="fill" className="text-emerald-600 dark:text-emerald-400 shrink-0" />
                             <span>Done</span>
                           </span>
                         ) : (
-                          <span className="flex items-center gap-1 text-text-muted font-medium text-[11px]">
-                            <Circle size={14} className="text-text-muted" />
+                          <span className="flex items-center gap-1 text-text-muted font-medium text-[11px] shrink-0 whitespace-nowrap">
+                            <Circle size={14} className="text-text-muted shrink-0" />
                             <span>Pending</span>
                           </span>
                         )}
