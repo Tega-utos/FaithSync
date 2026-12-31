@@ -191,19 +191,20 @@ export async function POST(req: Request) {
         } else if (!isGroupSession) {
           const { data: buddyRows } = await (supabase
             .from('buddies') as any)
-            .select('user_id, buddy_id')
+            .select('user_id, buddy_id, connection_type')
             .or(`user_id.eq.${user.id},buddy_id.eq.${user.id}`)
             .eq('status', 'accepted')
 
           if (buddyRows && buddyRows.length > 0) {
-            const partnerIds = buddyRows.map((b: any) =>
-              b.user_id === user.id ? b.buddy_id : b.user_id
-            )
+            const partnerIds = buddyRows
+              .filter((b: any) => b.connection_type !== 'square')
+              .map((b: any) => (b.user_id === user.id ? b.buddy_id : b.user_id))
 
-            const { data: partnerProfiles } = await (supabase
-              .from('profiles') as any)
-              .select('id, preferences')
-              .in('id', partnerIds)
+            const { data: partnerProfiles } = partnerIds.length > 0
+              ? await (supabase.from('profiles') as any)
+                  .select('id, preferences')
+                  .in('id', partnerIds)
+              : { data: [] }
 
             const allowedPartnerIds: string[] = []
             ;(partnerProfiles || []).forEach((p: any) => {
@@ -220,11 +221,11 @@ export async function POST(req: Request) {
                 senderName,
                 targetUserIds: allowedPartnerIds,
                 type: 'buddy_clockin_completed',
-                title: `${senderName} Clocked In!`,
+                title: `${senderName} — Devotion Completed`,
                 message: `🎉 ${senderName} completed ${durationMins}m of ${disciplineLabel}!${
                   updatedStreak > 0 ? ` Streak: ${updatedStreak} days 🔥` : ''
                 }`,
-                url: `/history`,
+                url: `/buddy-chat/${user.id}`,
                 icon: 'fire',
               })
             }

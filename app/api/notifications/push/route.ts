@@ -116,13 +116,7 @@ export async function POST(req: NextRequest) {
     const senderName = await resolveSenderDisplayName(supabase, user)
 
     let notifTitle = title || 'FaithSync Notification'
-    let notifBody = (message || 'You have a new devotion alert.').replace(/\bYour buddy\b/gi, senderName)
-    if (notifyPermanentBuddies && type === 'buddy_clockin_completed' && !notifBody.includes(senderName)) {
-      notifBody = `🎉 ${senderName} ${notifBody.replace(/^🎉\s*/, '').toLowerCase()}`
-      notifTitle = `${senderName} Completed Devotion`
-    } else if (notifyPermanentBuddies && type === 'buddy_clockin_started') {
-      notifTitle = `${senderName} Clocked In`
-    }
+    let notifBody = message || 'You have a new devotion alert.'
     let routeUrl = url
     let notifIcon = 'bell'
 
@@ -132,12 +126,12 @@ export async function POST(req: NextRequest) {
       if (!routeUrl) routeUrl = `/buddy-chat/${user.id}`
       notifIcon = 'timer'
     } else if (type === 'buddy_clockin_started') {
-      notifTitle = title || 'Live Altar Started'
+      notifTitle = notifyPermanentBuddies ? `${senderName} — Live Altar Started` : title || 'Live Altar Started'
       notifBody = message || `🔥 ${senderName} is on the Altar! Tapped in — tap to join live.`
       if (!routeUrl) routeUrl = `/buddy-chat/${user.id}?joinLive=true`
       notifIcon = 'fire'
     } else if (type === 'buddy_clockin_completed') {
-      notifTitle = title || 'Devotion Completed'
+      notifTitle = notifyPermanentBuddies ? `${senderName} — Devotion Completed` : title || 'Devotion Completed'
       notifBody = message || `🎉 ${senderName} completed their devotion session!`
       if (!routeUrl) routeUrl = `/buddy-chat/${user.id}`
       notifIcon = 'fire'
@@ -190,16 +184,28 @@ export async function POST(req: NextRequest) {
 
     if (!routeUrl) routeUrl = '/sync'
 
+    // Personalize generic "Your buddy" phrasing & ensure senderName is always present for buddy completion alerts
+    notifBody = notifBody.replace(/\bYour buddy\b/gi, senderName)
+    if (notifyPermanentBuddies && type === 'buddy_clockin_completed' && !notifBody.includes(senderName)) {
+      notifBody = `🎉 ${senderName} ${notifBody.replace(/^🎉\s*/, '').toLowerCase()}`
+    }
+
     // If notifyPermanentBuddies is requested (e.g. personal solo clock-in start/complete),
-    // resolve accepted permanent buddies (excluding 72h Square connections)
+    // resolve accepted permanent buddies (excluding 72h Square connections & respecting partnership permissions)
     if (notifyPermanentBuddies && targets.length === 0) {
       const { data: buddyRows } = await (supabase.from('buddies') as any)
-        .select('user_id, buddy_id, connection_type, status')
+        .select('user_id, buddy_id, connection_type, status, permissions')
         .or(`user_id.eq.${user.id},buddy_id.eq.${user.id}`)
         .eq('status', 'accepted')
 
       ;(buddyRows || []).forEach((b: any) => {
         if (b.connection_type === 'square') return
+        if (
+          type === 'buddy_clockin_started' &&
+          (b.permissions?.shareLiveSession === false || b.permissions?.sendNotificationOnStart === false)
+        ) {
+          return
+        }
         const partnerId = b.user_id === user.id ? b.buddy_id : b.user_id
         if (partnerId) targets.push(partnerId)
       })

@@ -780,6 +780,33 @@ export default function ProfilePage() {
     }
   }
 
+  // Persist a single notification toggle immediately so changes never get lost if user closes the sheet
+  const persistNotifToggle = async (key: string, value: boolean) => {
+    try {
+      const supabase = createClient()
+      const {
+        data: { user },
+      } = await supabase.auth.getUser()
+      if (!user) return
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select('preferences')
+        .eq('id', user.id)
+        .single()
+      const prevPrefs = (profile?.preferences as any) || {}
+      const newPrefs = { ...prevPrefs, [key]: value }
+      await supabase
+        .from('profiles')
+        .update({ preferences: newPrefs, updated_at: new Date().toISOString() })
+        .eq('id', user.id)
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('faithsync_user_notif_prefs', JSON.stringify(newPrefs))
+      }
+    } catch (err) {
+      console.error('Failed to auto-save notification toggle:', err)
+    }
+  }
+
   // Save Privacy Preferences
   const handleSavePrivacy = async () => {
     setIsPrivacyOpen(false)
@@ -1682,7 +1709,11 @@ export default function ProfilePage() {
                       type="button"
                       role="switch"
                       aria-checked={notifBuddyLiveSessions}
-                      onClick={() => setNotifBuddyLiveSessions(!notifBuddyLiveSessions)}
+                      onClick={() => {
+                        const next = !notifBuddyLiveSessions
+                        setNotifBuddyLiveSessions(next)
+                        persistNotifToggle('notifBuddyLiveSessions', next)
+                      }}
                       className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors duration-200 ease-in-out cursor-pointer shrink-0 ${
                         notifBuddyLiveSessions ? 'bg-[#0E0E0E] dark:bg-[#234537]' : 'bg-[#E5E7EB] dark:bg-neutral-800'
                       }`}
@@ -1705,7 +1736,11 @@ export default function ProfilePage() {
                       type="button"
                       role="switch"
                       aria-checked={notifBuddyClockins}
-                      onClick={() => setNotifBuddyClockins(!notifBuddyClockins)}
+                      onClick={() => {
+                        const next = !notifBuddyClockins
+                        setNotifBuddyClockins(next)
+                        persistNotifToggle('notifBuddyClockins', next)
+                      }}
                       className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors duration-200 ease-in-out cursor-pointer shrink-0 ${
                         notifBuddyClockins ? 'bg-[#0E0E0E] dark:bg-[#234537]' : 'bg-[#E5E7EB] dark:bg-neutral-800'
                       }`}
@@ -1728,7 +1763,11 @@ export default function ProfilePage() {
                       type="button"
                       role="switch"
                       aria-checked={notifBuddyNudges}
-                      onClick={() => setNotifBuddyNudges(!notifBuddyNudges)}
+                      onClick={() => {
+                        const next = !notifBuddyNudges
+                        setNotifBuddyNudges(next)
+                        persistNotifToggle('notifBuddyNudges', next)
+                      }}
                       className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors duration-200 ease-in-out cursor-pointer shrink-0 ${
                         notifBuddyNudges ? 'bg-[#0E0E0E] dark:bg-[#234537]' : 'bg-[#E5E7EB] dark:bg-neutral-800'
                       }`}
