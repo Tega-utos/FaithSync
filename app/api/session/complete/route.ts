@@ -215,6 +215,12 @@ export async function POST(req: Request) {
             })
 
             if (allowedPartnerIds.length > 0) {
+              const { data: senderProf } = await (supabase.from('profiles') as any)
+                .select('preferences')
+                .eq('id', user.id)
+                .maybeSingle()
+              const shareMyStreak = senderProf?.preferences?.publicStreak !== false
+
               await dispatchServerNotification({
                 supabase,
                 senderId: user.id,
@@ -223,7 +229,7 @@ export async function POST(req: Request) {
                 type: 'buddy_clockin_completed',
                 title: `${senderName} — Devotion Completed`,
                 message: `🎉 ${senderName} completed ${durationMins}m of ${disciplineLabel}!${
-                  updatedStreak > 0 ? ` Streak: ${updatedStreak} days 🔥` : ''
+                  shareMyStreak && updatedStreak > 0 ? ` Streak: ${updatedStreak} days 🔥` : ''
                 }`,
                 url: `/buddy-chat/${user.id}`,
                 icon: 'fire',

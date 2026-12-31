@@ -113,8 +113,10 @@ async function formatResults(
       p.username?.trim() ||
       (p.email ? p.email.split('@')[0] : 'A Believer')
 
-    const streak = streakMap[p.id] ?? (p.preferences?.admin_adjusted_streak ?? 0)
-    const isDailyActive = streak > 0
+    const shareStreak = p.preferences?.publicStreak !== false
+    const rawStreak = streakMap[p.id] ?? (p.preferences?.admin_adjusted_streak ?? 0)
+    const streak = shareStreak ? rawStreak : 0
+    const isDailyActive = rawStreak > 0
 
     return {
       id: p.id,
@@ -124,7 +126,8 @@ async function formatResults(
       church: p.church || '',
       buddyCode: p.buddy_code || '',
       streakDays: streak,
-      activityLevel: streak > 0 ? `${streak}d Streak` : isDailyActive ? 'Active' : 'Believer',
+      streakHidden: !shareStreak,
+      activityLevel: !shareStreak ? 'Believer' : streak > 0 ? `${streak}d Streak` : isDailyActive ? 'Active' : 'Believer',
       goalLength: 'Daily Devotion',
       connectionStatus: conn ? conn.status : 'none',
       connectionId: conn ? conn.connectionId : null,

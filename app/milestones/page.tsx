@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   CaretLeft,
@@ -16,6 +16,7 @@ import {
   CheckCircle,
 } from '@phosphor-icons/react'
 import { useMilestonesData } from '@/features/milestones/hooks/useMilestonesData'
+import { createClient } from '@/lib/supabase/client'
 
 interface StreakBadgeConfig {
   id: string
@@ -82,6 +83,33 @@ function formatDuration(totalMinutes: number): string {
 export default function MilestonesPage() {
   const router = useRouter()
   const { stats, isLoading: loading, mutate } = useMilestonesData()
+  const [allowShareMilestones, setAllowShareMilestones] = useState(true)
+
+  useEffect(() => {
+    let mounted = true
+    async function loadMilestonePrivacy() {
+      try {
+        const supabase = createClient()
+        const {
+          data: { user },
+        } = await supabase.auth.getUser()
+        if (!user || !mounted) return
+        const { data: prof } = await supabase
+          .from('profiles')
+          .select('preferences')
+          .eq('id', user.id)
+          .maybeSingle()
+        const prefs = (prof?.preferences as any) || {}
+        if (mounted) {
+          setAllowShareMilestones(prefs.publicMilestones !== false)
+        }
+      } catch {}
+    }
+    loadMilestonePrivacy()
+    return () => {
+      mounted = false
+    }
+  }, [])
 
   useEffect(() => {
     const handleUpdate = () => mutate()
@@ -289,20 +317,22 @@ export default function MilestonesPage() {
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        router.push(
-                          `/square?compose=true&intent=testimony&verse=${encodeURIComponent(
-                            `🏆 Praise God! I unlocked the "${badge.title}" consistency milestone on FaithSync!`
-                          )}`
-                        )
-                      }
-                      className="relative z-10 p-2 rounded-xl bg-white/10 dark:bg-black/10 hover:bg-white/20 dark:hover:bg-black/20 text-white dark:text-[#0E0E0E] transition-colors shrink-0 cursor-pointer"
-                      title="Share milestone to Community Square"
-                    >
-                      <ShareNetwork size={16} />
-                    </button>
+                    {allowShareMilestones && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          router.push(
+                            `/square?compose=true&intent=testimony&verse=${encodeURIComponent(
+                              `🏆 Praise God! I unlocked the "${badge.title}" consistency milestone on FaithSync!`
+                            )}`
+                          )
+                        }
+                        className="relative z-10 p-2 rounded-xl bg-white/10 dark:bg-black/10 hover:bg-white/20 dark:hover:bg-black/20 text-white dark:text-[#0E0E0E] transition-colors shrink-0 cursor-pointer"
+                        title="Share milestone to Community Square"
+                      >
+                        <ShareNetwork size={16} />
+                      </button>
+                    )}
                   </div>
                 )
               })}

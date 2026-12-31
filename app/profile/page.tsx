@@ -2050,9 +2050,13 @@ export default function ProfilePage() {
                   type="button"
                   role="switch"
                   aria-checked={publicStreak}
-                  onClick={() => setPublicStreak(!publicStreak)}
+                  onClick={() => {
+                    const next = !publicStreak
+                    setPublicStreak(next)
+                    persistNotifToggle('publicStreak', next)
+                  }}
                   className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors duration-200 ease-in-out cursor-pointer ${
-                    publicStreak ? 'bg-[#0E0E0E]' : 'bg-[#E5E7EB]'
+                    publicStreak ? 'bg-[#0E0E0E] dark:bg-[#234537]' : 'bg-[#E5E7EB] dark:bg-neutral-800'
                   }`}
                 >
                   <div
@@ -2069,9 +2073,13 @@ export default function ProfilePage() {
                   type="button"
                   role="switch"
                   aria-checked={publicMilestones}
-                  onClick={() => setPublicMilestones(!publicMilestones)}
+                  onClick={() => {
+                    const next = !publicMilestones
+                    setPublicMilestones(next)
+                    persistNotifToggle('publicMilestones', next)
+                  }}
                   className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors duration-200 ease-in-out cursor-pointer ${
-                    publicMilestones ? 'bg-[#0E0E0E]' : 'bg-[#E5E7EB]'
+                    publicMilestones ? 'bg-[#0E0E0E] dark:bg-[#234537]' : 'bg-[#E5E7EB] dark:bg-neutral-800'
                   }`}
                 >
                   <div

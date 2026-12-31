@@ -13,9 +13,12 @@ import {
   Copy,
   CircleNotch,
   ChatCircle,
+  Fire,
+  Trophy,
 } from '@phosphor-icons/react'
 import { createClient } from '@/lib/supabase/client'
 import { shareOrCopyCode } from '@/lib/utils/syncCodes'
+import { calculateUserStreak } from '@/lib/utils/streak'
 
 export default function OtherUserProfilePage() {
   const params = useParams()
@@ -30,9 +33,12 @@ export default function OtherUserProfilePage() {
   const [sendingRequest, setSendingRequest] = useState(false)
   const [copiedCode, setCopiedCode] = useState(false)
 
-  // Faith Walk Summary (Privacy-preserving: Active Today vs Pending)
+  // Faith Walk Summary (Privacy-preserving: respects publicStreak & publicMilestones)
   const [prayerActiveToday, setPrayerActiveToday] = useState(false)
   const [studyActiveToday, setStudyActiveToday] = useState(false)
+  const [visibleStreak, setVisibleStreak] = useState<number | null>(null)
+  const [visibleLongestStreak, setVisibleLongestStreak] = useState<number>(0)
+  const [showPublicMilestones, setShowPublicMilestones] = useState(false)
 
   useEffect(() => {
     async function loadOtherUserProfile() {
@@ -51,10 +57,10 @@ export default function OtherUserProfilePage() {
           return
         }
 
-        // 1. Fetch Target Profile
+        // 1. Fetch Target Profile (including privacy preferences)
         const { data: targetProfile, error: profErr } = await supabase
           .from('profiles')
-          .select('id, display_name, avatar_url, bio, buddy_code')
+          .select('id, display_name, avatar_url, bio, buddy_code, church, preferences')
           .eq('id', targetUserId)
           .maybeSingle()
 
@@ -71,10 +77,36 @@ export default function OtherUserProfilePage() {
           setPrayerActiveToday(true)
           setStudyActiveToday(false)
         } else {
+          const targetPrefs = ((targetProfile as any).preferences as any) || {}
+          const allowStreak = targetPrefs.publicStreak !== false
+          const allowMilestones = targetPrefs.publicMilestones !== false
+
           setProfile({
             ...targetProfile,
             church: (targetProfile as any).church || 'Local Assembly',
           })
+
+          if (allowStreak) {
+            try {
+              const streak = await calculateUserStreak(targetUserId, supabase)
+              setVisibleStreak(streak)
+            } catch {
+              setVisibleStreak(null)
+            }
+          } else {
+            setVisibleStreak(null)
+          }
+
+          if (allowMilestones) {
+            const best = Math.max(
+              Number(targetPrefs.longest_streak_days || 0),
+              allowStreak ? 0 : 0
+            )
+            setVisibleLongestStreak(best)
+            setShowPublicMilestones(true)
+          } else {
+            setShowPublicMilestones(false)
+          }
 
           // 2. Check Connection Status & Partnership Permissions
           let canSeeHistory = true
@@ -250,11 +282,44 @@ export default function OtherUserProfilePage() {
             {displayName}
           </h2>
 
-          {/* Bright green pill for Local Assembly */}
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-400 border border-emerald-300/40 dark:border-emerald-700/40 text-xs font-bold">
-            <Church size={13} className="text-emerald-700 dark:text-emerald-400" />
-            <span>{church}</span>
+          {/* Bright green pill for Local Assembly + Optional Public Streak Pill */}
+          <div className="flex items-center justify-center gap-2 flex-wrap">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-400 border border-emerald-300/40 dark:border-emerald-700/40 text-xs font-bold">
+              <Church size={13} className="text-emerald-700 dark:text-emerald-400" />
+              <span>{church}</span>
+            </div>
+
+            {visibleStreak !== null && (
+              <div className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-[#FBBF24] border border-[#FBBF24]/40 text-xs font-black">
+                <Fire size={13} weight="fill" className="text-[#FBBF24]" />
+                <span>{visibleStreak}-Day Streak</span>
+              </div>
+            )}
           </div>
+
+          {/* Public Unlocked Milestones (shown only when user has Share Milestones enabled) */}
+          {showPublicMilestones && Math.max(visibleLongestStreak, visibleStreak || 0) >= 3 && (
+            <div className="flex items-center justify-center gap-1.5 flex-wrap pt-1">
+              {[
+                { days: 3, label: '3-Day Fire Starter' },
+                { days: 7, label: '7-Day Faithful Walk' },
+                { days: 14, label: '14-Day Overcomer' },
+                { days: 30, label: '30-Day Altar Keeper' },
+                { days: 100, label: '100-Day Champion' },
+                { days: 365, label: '365-Day Pillar' },
+              ]
+                .filter((b) => Math.max(visibleLongestStreak, visibleStreak || 0) >= b.days)
+                .map((b) => (
+                  <span
+                    key={b.days}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#0E0E0E] dark:bg-white/10 text-[#FBBF24] text-[10px] font-extrabold border border-[#FBBF24]/30"
+                  >
+                    <Trophy size={10} weight="fill" />
+                    <span>{b.label}</span>
+                  </span>
+                ))}
+            </div>
+          )}
 
           {/* Bio: Centered, italicized, muted gray font */}
           {bio && (
