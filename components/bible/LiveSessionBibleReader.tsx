@@ -16,7 +16,6 @@ import {
   getVerse,
   BIBLE_VERSIONS,
   ScriptureChapterResult,
-  getUserPreferredBibleVersion,
 } from '@/lib/scripture'
 
 export interface LiveSessionBibleReaderProps {
@@ -125,7 +124,14 @@ export function LiveSessionBibleReader({
   const [selectedBook, setSelectedBook] = useState<string>(initialParsed.book)
   const [selectedChapter, setSelectedChapter] = useState<number>(initialParsed.chapter)
   const [searchInput, setSearchInput] = useState<string>('')
-  const [selectedVersion, setSelectedVersion] = useState<string>(() => getUserPreferredBibleVersion() || 'web')
+  const [selectedVersion, setSelectedVersion] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        return localStorage.getItem('faithsync_preferred_bible_version') || 'niv'
+      } catch {}
+    }
+    return 'niv'
+  })
   const [fontSize, setFontSize] = useState<'sm' | 'base' | 'lg'>('base')
   const [chapterData, setChapterData] = useState<ScriptureChapterResult | null>(null)
   const [loading, setLoading] = useState<boolean>(false)
