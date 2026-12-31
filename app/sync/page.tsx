@@ -1402,7 +1402,7 @@ export default function SyncPage() {
               <input
                 type="text"
                 required
-                maxLength={12}
+                maxLength={120}
                 value={joinCodeInput}
                 onChange={(e) => setJoinCodeInput(e.target.value)}
                 placeholder="SYNC-XXXXXX"

@@ -41,45 +41,83 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized. Please log in.' }, { status: 401 })
     }
 
-    const rawCode = body.code || ''
-    const normalized = rawCode.trim().toUpperCase()
+    let rawCode = String(body.code || '').trim()
+    // Extract code cleanly even if user pasted a full invite link or share text
+    const refMatch = rawCode.match(/[?&]ref=([A-Za-z0-9_-]+)/i)
+    if (refMatch?.[1]) {
+      rawCode = refMatch[1]
+    } else {
+      const tokenMatch = rawCode.match(/\b((?:FS|SYNC|FAITH)[-_]?[A-Z0-9]{4,10})\b/i)
+      if (tokenMatch?.[1]) {
+        rawCode = tokenMatch[1]
+      }
+    }
 
-    if (!normalized) {
+    const normalized = rawCode.trim().toUpperCase().replace(/^#/, '').replace(/\s+/g, '')
+    const cleanCore = normalized.replace(/^(FS|SYNC|FAITH)[-_]?/, '').replace(/[^A-Z0-9]/g, '')
+
+    if (!normalized || cleanCore.length < 3) {
       return NextResponse.json({ error: 'Please enter a valid Buddy Sync Code.' }, { status: 400 })
     }
 
-    // 1. Search for target profile by buddy_code with fuzzy prefix matching (supports FS-, SYNC-, raw codes)
-    const cleanCore = normalized.replace(/^(FS|SYNC)[-_]?/, '')
-    const possibleCodes = [
-      normalized,
-      cleanCore,
-      `FS-${cleanCore}`,
-      `FS${cleanCore}`,
-      `SYNC-${cleanCore}`,
-      `SYNC${cleanCore}`,
-    ]
+    // 1. Search for target profile by buddy_code with exact prefix variants (supports FS-, SYNC-, raw codes)
+    const possibleCodes = Array.from(
+      new Set([
+        normalized,
+        cleanCore,
+        `FS-${cleanCore}`,
+        `FS${cleanCore}`,
+        `SYNC-${cleanCore}`,
+        `SYNC${cleanCore}`,
+      ])
+    )
 
-    const { data: targetProfile, error: searchErr } = await supabase
+    let targetProfile: any = null
+
+    const { data: exactMatches } = await supabase
       .from('profiles')
       .select('id, display_name, avatar_url, buddy_code')
       .in('buddy_code', possibleCodes)
-      .maybeSingle()
+      .limit(1)
 
-    if (searchErr || !targetProfile) {
-      // Secondary fallback search with ilike
-      const { data: fallbackProf } = await supabase
+    if (exactMatches && exactMatches.length > 0) {
+      targetProfile = exactMatches[0]
+    }
+
+    if (!targetProfile && cleanCore.length >= 4) {
+      // Secondary fallback search with ilike (using limit(1) so multiple partial matches never fail)
+      const { data: fallbackMatches } = await supabase
         .from('profiles')
         .select('id, display_name, avatar_url, buddy_code')
         .ilike('buddy_code', `%${cleanCore}%`)
-        .maybeSingle()
+        .limit(1)
 
-      if (!fallbackProf) {
+      if (fallbackMatches && fallbackMatches.length > 0) {
+        targetProfile = fallbackMatches[0]
+      }
+    }
+
+    if (!targetProfile) {
+      // Helpful hint if they accidentally entered a Group Sync Code in the Buddy box
+      const { data: matchingGroup } = await (supabase.from('groups') as any)
+        .select('id, name')
+        .ilike('code', `%${cleanCore}%`)
+        .limit(1)
+
+      if (matchingGroup && matchingGroup.length > 0) {
         return NextResponse.json(
-          { error: 'No believer found with this Sync Code. Please verify the code and try again.' },
+          {
+            error:
+              'That looks like a Group Sync Code, not a Buddy Sync Code. Go to SynC → Groups → "Join with Code" to join that group!',
+          },
           { status: 404 }
         )
       }
-      return await processBuddyConnect(supabase, user, fallbackProf)
+
+      return NextResponse.json(
+        { error: 'No believer found with this Sync Code. Please verify the code and try again.' },
+        { status: 404 }
+      )
     }
 
     return await processBuddyConnect(supabase, user, targetProfile)

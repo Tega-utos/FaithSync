@@ -1,6 +1,6 @@
 import { createClient } from '@/lib/supabase/client'
 import { normalizeCode, generateUnambiguousCode } from '@/lib/utils/syncCodes'
-import { getMemoryCache, setMemoryCache } from '@/lib/cache/clientCache'
+import { getMemoryCache, setMemoryCache, invalidateMemoryCache } from '@/lib/cache/clientCache'
 import { getDevotionState } from '@/lib/devotionSync'
 import { getChatLastReadAt } from '@/lib/utils/chatUnread'
 
@@ -236,7 +236,6 @@ export async function createGroup(data: {
     category: data.category,
     church: data.church || 'Local Assembly',
     code: generatedCode,
-    invite_code: generatedCode,
     guidelines: data.guidelines || null,
     is_private: data.is_private || false,
     created_by: user.id,
@@ -245,7 +244,7 @@ export async function createGroup(data: {
   const { data: newGroup, error } = await (supabase
     .from('groups') as any)
     .insert(insertPayload)
-    .select('id, code, invite_code')
+    .select('id, code')
     .single()
 
   if (error || !newGroup) {
@@ -260,7 +259,8 @@ export async function createGroup(data: {
     role: 'owner',
   })
 
-  return { id: newGroup.id, code: newGroup.invite_code || newGroup.code || generatedCode }
+  invalidateMemoryCache('public_groups_list')
+  return { id: newGroup.id, code: newGroup.code || generatedCode }
 }
 
 export async function joinGroupByCode(rawCode: string): Promise<{ success: boolean; group?: GroupItem; error?: string }> {
@@ -269,67 +269,35 @@ export async function joinGroupByCode(rawCode: string): Promise<{ success: boole
 
   const supabase = createClient()
   const {
-    data: { user },
-  } = await supabase.auth.getUser()
+    data: { session },
+  } = await supabase.auth.getSession()
 
-  if (!user) return { success: false, error: 'Please sign in first.' }
+  if (!session?.user) return { success: false, error: 'Please sign in first.' }
 
   try {
-    const cleanCore = normalized.replace(/^(SYNC|GRP)[-_]?/, '')
-    const possibleCodes = [
-      normalized,
-      cleanCore,
-      `SYNC-${cleanCore}`,
-      `SYNC${cleanCore}`,
-      `GRP-${cleanCore}`,
-      `GRP${cleanCore}`,
-    ]
-
-    // Exact & Prefix Lookups
-    let { data: group } = await (supabase
-      .from('groups') as any)
-      .select('*')
-      .or(
-        `invite_code.eq.${normalized},code.eq.${normalized},invite_code.eq.${cleanCore},code.eq.${cleanCore},invite_code.eq.SYNC-${cleanCore},code.eq.SYNC-${cleanCore}`
-      )
-      .maybeSingle()
-
-    if (!group && cleanCore.length >= 4) {
-      // Fuzzy ilike fallback
-      const { data: fallbackGroup } = await (supabase
-        .from('groups') as any)
-        .select('*')
-        .or(`invite_code.ilike.%${cleanCore}%,code.ilike.%${cleanCore}%`)
-        .maybeSingle()
-      group = fallbackGroup
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (session.access_token) {
+      headers['Authorization'] = `Bearer ${session.access_token}`
     }
 
-    if (!group) {
-      return { success: false, error: 'No group found matching this Sync Code. Please verify the code.' }
+    const res = await fetch('/api/group/join', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ code: rawCode }),
+    })
+
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || !data.success) {
+      return {
+        success: false,
+        error: data.error || 'No group found matching this Sync Code. Please verify the code.',
+      }
     }
 
-    // Join the group member table
-    await (supabase.from('group_members') as any).upsert(
-      {
-        group_id: group.id,
-        user_id: user.id,
-        role: 'member',
-      },
-      { onConflict: 'group_id,user_id' }
-    )
-
+    invalidateMemoryCache('public_groups_list')
     return {
       success: true,
-      group: {
-        id: group.id,
-        name: group.name,
-        category: group.category,
-        church: group.church || 'Local Assembly',
-        code: group.invite_code || group.code,
-        memberCount: 1,
-        isLive: false,
-        activeTimeToday: '0m',
-      },
+      group: data.group,
     }
   } catch (err: any) {
     console.error('joinGroupByCode fatal error:', err)

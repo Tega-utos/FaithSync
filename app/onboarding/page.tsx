@@ -663,7 +663,7 @@ export default function OnboardingPage() {
                 value={friendCode}
                 onChange={(e) => setFriendCode(e.target.value.toUpperCase())}
                 placeholder="Have a buddy's code? (Optional)"
-                maxLength={12}
+                maxLength={120}
                 className="flex-1 px-4 py-3 rounded-2xl bg-surface/70 dark:bg-neutral-900/70 border border-border/80 dark:border-white/15 font-mono text-[13px] font-normal text-text-primary placeholder:text-text-muted/60 placeholder:font-normal outline-none focus:border-border focus:ring-2 focus:ring-black/5 dark:focus:ring-white/10 uppercase transition-all"
               />
             </div>
