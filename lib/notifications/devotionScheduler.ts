@@ -1,8 +1,11 @@
 'use client'
 
+import { createClient } from '@/lib/supabase/client'
+
 /**
  * Devotion Scheduler & Evening Streak Risk Monitor
- * Checks user reminder preferences and triggers notifications locally or via Web Push.
+ * Checks user reminder preferences and triggers both In-App Bell notifications
+ * (via /api/notifications/push) and local/Web Push notifications.
  */
 
 export interface DevotionSchedulerOptions {
@@ -12,9 +15,88 @@ export interface DevotionSchedulerOptions {
     notifStreakReminders?: boolean
     prayerReminderTime?: string // 'HH:mm' e.g. '07:00'
     studyReminderTime?: string // 'HH:mm' e.g. '21:00'
+    daily_reminder_time?: string
+    reminderTimes?: {
+      daily?: string
+      prayer?: string
+      study?: string
+    }
   }
   todayTotalMins: number
   currentStreak: number
+}
+
+function getLocalDateKey(now: Date): string {
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+async function dispatchSelfReminder({
+  userId,
+  type,
+  title,
+  body,
+  url,
+  tag,
+}: {
+  userId: string
+  type: 'streak_at_risk' | 'daily_reminder'
+  title: string
+  body: string
+  url: string
+  tag: string
+}) {
+  // 1. Always persist in-app Dashboard Bell notification + trigger Web Push via server API
+  try {
+    const supabase = createClient()
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (session?.access_token) {
+      headers['Authorization'] = `Bearer ${session.access_token}`
+    }
+
+    fetch('/api/notifications/push', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        targetUserId: userId,
+        type,
+        title,
+        message: body,
+        url,
+      }),
+    }).catch(() => {})
+  } catch {}
+
+  // 2. Also fire immediate local notification when browser permission is granted
+  try {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.ready.then((reg) => {
+          reg.showNotification(title, {
+            body,
+            icon: '/assets/fs-icon-192.png',
+            badge: '/assets/fs-icon-192.png',
+            tag,
+            data: { url },
+          } as any)
+        })
+      } else {
+        new Notification(title, {
+          body,
+          icon: '/assets/fs-icon-192.png',
+          tag,
+        })
+      }
+    }
+  } catch (err) {
+    console.error('Local notification error:', err)
+  }
 }
 
 export function checkAndTriggerDevotionAlerts({
@@ -23,98 +105,82 @@ export function checkAndTriggerDevotionAlerts({
   todayTotalMins,
   currentStreak,
 }: DevotionSchedulerOptions) {
-  if (typeof window === 'undefined' || !('Notification' in window)) return
-
-  if (Notification.permission !== 'granted') return
+  if (typeof window === 'undefined' || !userId) return
 
   const now = new Date()
-  const todayKey = now.toISOString().split('T')[0]
-  const currentHour = now.getHours()
-  const currentMinute = now.getMinutes()
-  const currentTimeMinutes = currentHour * 60 + currentMinute
+  const todayKey = getLocalDateKey(now)
+  const currentTimeMinutes = now.getHours() * 60 + now.getMinutes()
 
-  const notifDaily = preferences.notifDailyReminders ?? true
-  const notifStreak = preferences.notifStreakReminders ?? true
+  const notifDaily = preferences?.notifDailyReminders ?? true
+  const notifStreak = preferences?.notifStreakReminders ?? true
 
-  // Helper to trigger local browser notification
-  const fireNotification = (title: string, body: string, url: string = '/clock-in', tag: string = 'devotion') => {
-    try {
-      if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
-        navigator.serviceWorker.ready.then((reg) => {
-          reg.showNotification(title, {
-            body,
-            icon: '/icon-192.png',
-            badge: '/icon-192.png',
-            tag,
-            data: { url },
-          } as any)
-        })
-      } else {
-        new Notification(title, {
-          body,
-          icon: '/icon-192.png',
-          tag,
-        })
-      }
-    } catch (err) {
-      console.error('Local notification error:', err)
-    }
-  }
-
-  // 1. Evening 8:30 PM (20:30) Streak at Risk Warning
-  if (notifStreak && currentHour >= 20 && currentMinute >= 30 && todayTotalMins === 0) {
+  // 1. Evening 8:30 PM (20:30 = 1230 mins) Streak at Risk Warning (any time 20:30–23:59 if 0 mins logged)
+  if (notifStreak && currentTimeMinutes >= 20 * 60 + 30 && todayTotalMins === 0) {
     const streakKey = `faithsync_streak_warned_${todayKey}_${userId}`
-    const alreadyWarned = localStorage.getItem(streakKey)
-    if (!alreadyWarned) {
+    if (!localStorage.getItem(streakKey)) {
       localStorage.setItem(streakKey, 'true')
-      const streakText = currentStreak > 0 ? `your ${currentStreak}-day streak` : 'your altar'
-      fireNotification(
-        '🔥 Protect Your Streak',
-        `You haven't clocked in today yet. Take a moment before midnight to protect ${streakText}!`,
-        '/clock-in',
-        'streak-warning'
-      )
+      const streakText = currentStreak > 0 ? `your ${currentStreak}-day streak` : 'your daily altar'
+      void dispatchSelfReminder({
+        userId,
+        type: 'streak_at_risk',
+        title: '🔥 Protect Your Streak',
+        body: `You haven't clocked in today yet. Take a moment before midnight to protect ${streakText}!`,
+        url: '/clock-in',
+        tag: `streak-warning-${todayKey}`,
+      })
     }
   }
 
-  // 2. Daily Prayer Scheduled Devotion Reminder
-  if (notifDaily && preferences.prayerReminderTime) {
-    const [pHour, pMin] = preferences.prayerReminderTime.split(':').map(Number)
+  // 2. Daily Prayer Scheduled Devotion Alarm
+  const prayerTime =
+    preferences?.prayerReminderTime ||
+    preferences?.reminderTimes?.prayer ||
+    preferences?.daily_reminder_time ||
+    '07:00'
+
+  if (notifDaily && prayerTime) {
+    const [pHour, pMin] = String(prayerTime).split(':').map(Number)
     if (!isNaN(pHour) && !isNaN(pMin)) {
       const targetTimeMins = pHour * 60 + pMin
-      // If within 15 minutes of scheduled time
       if (Math.abs(currentTimeMinutes - targetTimeMins) <= 15) {
         const prayerKey = `faithsync_prayer_reminded_${todayKey}_${userId}`
-        const alreadyReminded = localStorage.getItem(prayerKey)
-        if (!alreadyReminded) {
+        if (!localStorage.getItem(prayerKey)) {
           localStorage.setItem(prayerKey, 'true')
-          fireNotification(
-            '🌅 Morning Devotion Time',
-            'Take 15 minutes to center your spirit in prayer and presence.',
-            '/clock-in',
-            'prayer-reminder'
-          )
+          void dispatchSelfReminder({
+            userId,
+            type: 'daily_reminder',
+            title: '🌅 Scheduled Prayer Time',
+            body: 'Your scheduled prayer alarm is ringing. Step into the Altar and spend time with God.',
+            url: '/clock-in',
+            tag: `prayer-reminder-${todayKey}`,
+          })
         }
       }
     }
   }
 
-  // 3. Daily Scripture Study Scheduled Devotion Reminder
-  if (notifDaily && preferences.studyReminderTime) {
-    const [sHour, sMin] = preferences.studyReminderTime.split(':').map(Number)
+  // 3. Daily Scripture Study Scheduled Devotion Alarm
+  const studyTime =
+    preferences?.studyReminderTime ||
+    preferences?.reminderTimes?.study ||
+    '21:00'
+
+  if (notifDaily && studyTime) {
+    const [sHour, sMin] = String(studyTime).split(':').map(Number)
     if (!isNaN(sHour) && !isNaN(sMin)) {
       const targetTimeMins = sHour * 60 + sMin
       if (Math.abs(currentTimeMinutes - targetTimeMins) <= 15) {
         const studyKey = `faithsync_study_reminded_${todayKey}_${userId}`
-        const alreadyReminded = localStorage.getItem(studyKey)
-        if (!alreadyReminded) {
+        if (!localStorage.getItem(studyKey)) {
           localStorage.setItem(studyKey, 'true')
-          fireNotification(
-            '📖 Scripture Study Time',
-            'Open the Word and meditate on scripture for your evening growth.',
-            '/clock-in',
-            'study-reminder'
-          )
+          void dispatchSelfReminder({
+            userId,
+            type: 'daily_reminder',
+            title: '📖 Scheduled Scripture Study',
+            body: 'Time for your scheduled Bible study. Open the Word and grow today.',
+            url: '/bible',
+            tag: `study-reminder-${todayKey}`,
+          })
         }
       }
     }

@@ -169,36 +169,64 @@ export default function HomePage() {
     }
   }, [router, mutate])
 
-  // Devotion Reminders & Evening Streak at Risk Alert Check
+  // Devotion Reminders & Evening 8:30 PM Streak at Risk Alert Monitor (syncs real DB prefs + checks every 60s)
   useEffect(() => {
-    async function triggerAlerts() {
+    if (!swrDashboard) return
+
+    let active = true
+    let cachedPrefs: any = null
+
+    async function runCheck() {
+      if (!active) return
       try {
         const supabase = createClient()
         const { data: { user } } = await supabase.auth.getUser()
-        if (user && swrDashboard) {
-          const todayTotal = (swrDashboard.prayerMinutes || 0) + (swrDashboard.studyMinutes || 0)
-          const currentStreak = swrDashboard.streakDays || 0
+        if (!user || !active) return
 
-          let userPrefs: any = {}
+        const todayTotal = (swrDashboard.prayerMinutes || 0) + (swrDashboard.studyMinutes || 0)
+        const currentStreak = swrDashboard.streakDays || 0
+
+        if (!cachedPrefs) {
+          let localPrefs: any = {}
           try {
             const raw = localStorage.getItem('faithsync_user_notif_prefs')
-            if (raw) userPrefs = JSON.parse(raw)
+            if (raw) localPrefs = JSON.parse(raw)
           } catch {}
 
-          checkAndTriggerDevotionAlerts({
-            userId: user.id,
-            preferences: userPrefs,
-            todayTotalMins: todayTotal,
-            currentStreak,
-          })
+          const { data: prof } = await supabase
+            .from('profiles')
+            .select('preferences')
+            .eq('id', user.id)
+            .maybeSingle()
+
+          cachedPrefs = { ...localPrefs, ...((prof?.preferences as any) || {}) }
+          try {
+            localStorage.setItem('faithsync_user_notif_prefs', JSON.stringify(cachedPrefs))
+          } catch {}
         }
+
+        checkAndTriggerDevotionAlerts({
+          userId: user.id,
+          preferences: cachedPrefs,
+          todayTotalMins: todayTotal,
+          currentStreak,
+        })
       } catch (err) {
         console.error('Devotion check note:', err)
       }
     }
 
-    if (swrDashboard) {
-      triggerAlerts()
+    runCheck()
+    const intervalId = setInterval(runCheck, 60_000)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') runCheck()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+
+    return () => {
+      active = false
+      clearInterval(intervalId)
+      document.removeEventListener('visibilitychange', onVisible)
     }
   }, [swrDashboard])
 
