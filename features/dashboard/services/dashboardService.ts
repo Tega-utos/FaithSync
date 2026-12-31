@@ -380,7 +380,7 @@ export async function fetchDashboardData(forceFresh = false): Promise<DashboardD
         connectionId: conn.id,
         name: pName,
         initial: pName.charAt(0).toUpperCase(),
-        isActiveNow: isLive || bpMins > 0 || bsMins > 0,
+        isActiveNow: isLive,
         isLiveNow: isLive,
         liveDiscipline: liveInfo?.discipline || 'prayer',
         liveFocusText: liveInfo?.focusText,

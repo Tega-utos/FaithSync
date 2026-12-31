@@ -63,6 +63,37 @@ export function Header() {
     }
   }, [])
 
+  // Broadcast real-time online presence while the user has FaithSync open (auto-clears on tab/app close)
+  // Skip on /sync and /buddy-chat which manage their own presence listener on the same channel
+  const pageManagesPresence =
+    pathname?.startsWith('/sync') || pathname?.startsWith('/buddy-chat')
+
+  useEffect(() => {
+    if (!user?.id || pageManagesPresence) return
+    const supabase = createClient()
+    const presenceChannel = supabase.channel('faithsync_global_presence', {
+      config: { presence: { key: user.id } },
+    })
+
+    presenceChannel.subscribe(async (status) => {
+      if (status === 'SUBSCRIBED') {
+        try {
+          await presenceChannel.track({
+            user_id: user.id,
+            online_at: new Date().toISOString(),
+          })
+        } catch {}
+      }
+    })
+
+    return () => {
+      try {
+        presenceChannel.untrack()
+      } catch {}
+      supabase.removeChannel(presenceChannel)
+    }
+  }, [user?.id, pageManagesPresence])
+
   if (!isVisible) {
     return null
   }

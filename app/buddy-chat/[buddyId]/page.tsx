@@ -130,7 +130,8 @@ export default function BuddyChatPage() {
   const [buddyChurch, setBuddyChurch] = useState('')
   const [buddyStreak, setBuddyStreak] = useState(0)
   const [buddyStatus, setBuddyStatus] = useState<'online' | 'offline'>('offline')
-  const [buddyLastSeen, setBuddyLastSeen] = useState('')
+  const [buddyLastSeen, setBuddyLastSeen] = useState('Offline')
+  const [isBuddyOnline, setIsBuddyOnline] = useState(false)
   const [isSquareConnection, setIsSquareConnection] = useState(false)
   const [squareConnectionExpiresAt, setSquareConnectionExpiresAt] = useState<string | null>(null)
   const [upgradingToPermanent, setUpgradingToPermanent] = useState(false)
@@ -244,7 +245,7 @@ export default function BuddyChatPage() {
   const [prayerFocusMode, setPrayerFocusMode] = useState<'plain' | 'timeline'>('plain')
   const [inviteDuration, setInviteDuration] = useState(15)
   const [inviteFocus, setInviteFocus] = useState('Praying for family, work and spiritual growth')
-  const [studyPassage, setStudyPassage] = useState('Hebrews 11 - Faith & Endurance')
+  const [studyPassage, setStudyPassage] = useState('')
   const [timelineSegments, setTimelineSegments] = useState<TimelineSegment[]>([
     {
       id: 'seg-1',
@@ -571,12 +572,49 @@ export default function BuddyChatPage() {
     return () => clearInterval(pollInterval)
   }, [buddyId, currentUser])
 
+  // Scroll to bottom when new messages arrive & mark this buddy chat as read
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
     if (buddyId) {
       markChatAsRead(`buddy:${buddyId}`)
     }
   }, [messages, buddyId])
+
+  // Real-time buddy online/offline presence via Supabase Presence
+  useEffect(() => {
+    if (!currentUser?.id || !buddyId) return
+    const supabase = createClient()
+    const channel = supabase.channel('faithsync_global_presence', {
+      config: { presence: { key: currentUser.id } },
+    })
+
+    const syncOnline = () => {
+      const state = channel.presenceState() as Record<string, any[]>
+      const present = Boolean(state[buddyId] && state[buddyId].length > 0)
+      setIsBuddyOnline(present)
+      setBuddyLastSeen(present ? 'Online' : 'Offline')
+    }
+
+    channel
+      .on('presence', { event: 'sync' }, syncOnline)
+      .on('presence', { event: 'join' }, syncOnline)
+      .on('presence', { event: 'leave' }, syncOnline)
+      .subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          try {
+            await channel.track({ user_id: currentUser.id, online_at: new Date().toISOString() })
+          } catch {}
+          syncOnline()
+        }
+      })
+
+    return () => {
+      try {
+        channel.untrack()
+      } catch {}
+      supabase.removeChannel(channel)
+    }
+  }, [currentUser?.id, buddyId])
 
   // Server-Anchored Wall-Clock Live Timer (survives tab switches, completes cleanly at target)
   useEffect(() => {
@@ -876,7 +914,7 @@ export default function BuddyChatPage() {
     const metaObj = {
       discipline: inviteDiscipline,
       durationMins: totalDuration,
-      focusText: inviteDiscipline === 'study' ? (studyPassage.trim() || 'Hebrews 11') : (inviteFocus.trim() || ''),
+      focusText: inviteDiscipline === 'study' ? studyPassage.trim() : (inviteFocus.trim() || ''),
       isScheduled: isScheduleEnabled,
       scheduledAt: isScheduleEnabled ? scheduledAtISO : undefined,
       startedAt: isScheduleEnabled ? scheduledAtISO : new Date().toISOString(),
@@ -1480,8 +1518,16 @@ export default function BuddyChatPage() {
                 {buddyName}
               </h2>
               <p className="text-[11px] text-text-secondary flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-                <span className="truncate">{buddyLastSeen}</span>
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    isBuddyPresentInRoom || isBuddyOnline
+                      ? 'bg-emerald-500'
+                      : 'bg-neutral-400 dark:bg-neutral-600'
+                  }`}
+                />
+                <span className="truncate">
+                  {isBuddyPresentInRoom ? 'In live room' : isBuddyOnline ? 'Online' : 'Offline'}
+                </span>
               </p>
             </div>
           </Link>
@@ -2369,21 +2415,9 @@ export default function BuddyChatPage() {
                     type="text"
                     value={studyPassage}
                     onChange={(e) => setStudyPassage(e.target.value)}
-                    placeholder="e.g. Hebrews 11 - Faith & Endurance"
+                    placeholder="Optional: enter any passage you want to study"
                     className="w-full px-3.5 py-2.5 bg-surface border border-border rounded-xl text-xs text-text-primary focus:outline-none focus:border-[#FBBF24] font-medium"
                   />
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-                    {['Hebrews 11', 'Romans 8', 'Psalm 23', 'John 15', 'Ephesians 6'].map((ref) => (
-                      <button
-                        key={ref}
-                        type="button"
-                        onClick={() => setStudyPassage(ref)}
-                        className="px-2 py-0.5 rounded-lg bg-surface hover:bg-subtle border border-border text-[10px] font-bold text-text-secondary hover:text-text-primary whitespace-nowrap cursor-pointer"
-                      >
-                        {ref}
-                      </button>
-                    ))}
-                  </div>
                 </div>
               )}
 
@@ -2562,7 +2596,7 @@ export default function BuddyChatPage() {
       <LiveSessionBibleReader
         isOpen={isBibleReaderOpen}
         onClose={() => setIsBibleReaderOpen(false)}
-        initialReference={studyPassage || liveFocusText || 'Hebrews 11'}
+        initialReference={studyPassage || liveFocusText || ''}
       />
 
       {/* ========================================================================= */}
@@ -2852,7 +2886,13 @@ export default function BuddyChatPage() {
                     <span>Open In-App Bible Reader</span>
                   </button>
                   <p className="text-[11px] text-slate-400 text-center">
-                    Reading: <span className="font-bold text-white">{studyPassage || liveFocusText || 'Hebrews 11'}</span>
+                    {liveFocusText ? (
+                      <>
+                        Reading: <span className="font-bold text-white">{liveFocusText}</span>
+                      </>
+                    ) : (
+                      <span>Open Bible to pick any passage</span>
+                    )}
                   </p>
                 </div>
               )}

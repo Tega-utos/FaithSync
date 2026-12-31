@@ -169,7 +169,7 @@ export default function GroupChatPage() {
   const [prayerFocusMode, setPrayerFocusMode] = useState<'plain' | 'timeline'>('plain')
   const [inviteDuration, setInviteDuration] = useState(30)
   const [inviteFocus, setInviteFocus] = useState('Praying for unity, revival and community')
-  const [studyPassage, setStudyPassage] = useState('Hebrews 11 - Faith & Endurance')
+  const [studyPassage, setStudyPassage] = useState('')
   const [timelineSegments, setTimelineSegments] = useState<TimelineSegment[]>([
     {
       id: 'seg-1',
@@ -204,7 +204,7 @@ export default function GroupChatPage() {
   const [liveDiscipline, setLiveDiscipline] = useState<'prayer' | 'study'>('study')
   const [liveDurationSecs, setLiveDurationSecs] = useState(0)
   const [liveTargetMins, setLiveTargetMins] = useState(30)
-  const [liveFocusText, setLiveFocusText] = useState('Hebrews 11 - Faith & Endurance')
+  const [liveFocusText, setLiveFocusText] = useState('')
   const [liveTimelineSegments, setLiveTimelineSegments] = useState<TimelineSegment[]>([])
   const [liveStartedAtMs, setLiveStartedAtMs] = useState<number | null>(null)
   const [activeLiveMessageId, setActiveLiveMessageId] = useState<string | null>(null)
@@ -796,7 +796,7 @@ export default function GroupChatPage() {
   const handleJoinGroupSession = async (msg: GroupChatMessage) => {
     const discipline = msg.meta?.discipline || 'study'
     const duration = msg.meta?.durationMins || 30
-    const focus = msg.meta?.focusText || 'Hebrews 11 - Faith & Endurance'
+    const focus = msg.meta?.focusText || ''
     const segments = (msg.meta as any)?.timelineSegments || []
     const endedAt = msg.meta?.endedAt
 
@@ -937,7 +937,7 @@ export default function GroupChatPage() {
     const metaObj = {
       discipline: inviteDiscipline,
       durationMins: totalDuration,
-      focusText: inviteDiscipline === 'study' ? (studyPassage.trim() || 'Hebrews 11') : (inviteFocus.trim() || ''),
+      focusText: inviteDiscipline === 'study' ? studyPassage.trim() : (inviteFocus.trim() || ''),
       isScheduled: isScheduleEnabled,
       scheduledAt: isScheduleEnabled ? scheduledAtISO : undefined,
       startedAt: isScheduleEnabled ? scheduledAtISO : new Date().toISOString(),
@@ -1014,7 +1014,7 @@ export default function GroupChatPage() {
             messageId: savedInviteId,
             discipline: inviteDiscipline,
             targetMins: totalDuration,
-            focusText: metaObj.focusText || 'Hebrews 11 - Faith & Endurance',
+            focusText: metaObj.focusText || '',
             startedAt: metaObj.startedAt,
             isGroup: true,
             notifyPartners: false,
@@ -1434,7 +1434,7 @@ export default function GroupChatPage() {
           if (msg.message_type === 'clockin_invite') {
             const discipline = msg.meta?.discipline || 'study'
             const durationMins = msg.meta?.durationMins || 30
-            const focusText = msg.meta?.focusText || 'Hebrews 11 - Faith & Endurance'
+            const focusText = msg.meta?.focusText || ''
             const targetStartTime = msg.meta?.scheduledAt
               ? new Date(msg.meta.scheduledAt).getTime()
               : msg.meta?.startedAt
@@ -2049,21 +2049,9 @@ export default function GroupChatPage() {
                     type="text"
                     value={studyPassage}
                     onChange={(e) => setStudyPassage(e.target.value)}
-                    placeholder="e.g. Hebrews 11 - Faith & Endurance"
+                    placeholder="Optional: enter any passage you want to study"
                     className="w-full px-3.5 py-2.5 bg-surface border border-border rounded-xl text-xs text-text-primary focus:outline-none focus:border-[#FBBF24] font-medium"
                   />
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-                    {['Hebrews 11', 'Romans 8', 'Psalm 23', 'John 15', 'Ephesians 6'].map((ref) => (
-                      <button
-                        key={ref}
-                        type="button"
-                        onClick={() => setStudyPassage(ref)}
-                        className="px-2 py-0.5 rounded-lg bg-surface hover:bg-subtle border border-border text-[10px] font-bold text-text-secondary hover:text-text-primary whitespace-nowrap cursor-pointer"
-                      >
-                        {ref}
-                      </button>
-                    ))}
-                  </div>
                 </div>
               )}
 
@@ -2322,7 +2310,7 @@ export default function GroupChatPage() {
       <LiveSessionBibleReader
         isOpen={isBibleReaderOpen}
         onClose={() => setIsBibleReaderOpen(false)}
-        initialReference={studyPassage || liveFocusText || 'Hebrews 11'}
+        initialReference={studyPassage || liveFocusText || ''}
       />
 
       {/* ========================================================================= */}
@@ -2594,7 +2582,13 @@ export default function GroupChatPage() {
                     <span>Open In-App Bible Reader</span>
                   </button>
                   <p className="text-[11px] text-slate-400 text-center">
-                    Reading: <span className="font-bold text-white">{studyPassage || liveFocusText || 'Hebrews 11'}</span>
+                    {liveFocusText ? (
+                      <>
+                        Reading: <span className="font-bold text-white">{liveFocusText}</span>
+                      </>
+                    ) : (
+                      <span>Open Bible to pick any passage</span>
+                    )}
                   </p>
                 </div>
               )}
