@@ -2,7 +2,7 @@ import Link from 'next/link'
 
 export const metadata = {
   title: 'Privacy Policy | FaithSync',
-  description: 'How FaithSync handles your account, devotion records, and optional YouTube Music connection.',
+  description: 'How FaithSync handles your account and devotion records.',
 }
 
 export default function PrivacyPolicyPage() {
@@ -39,34 +39,11 @@ export default function PrivacyPolicyPage() {
         </section>
 
         <section className="space-y-3 text-sm leading-relaxed text-text-secondary">
-          <h2 className="text-base font-extrabold text-text-primary">3. Google &amp; YouTube API Data</h2>
+          <h2 className="text-base font-extrabold text-text-primary">3. Data Retention &amp; Deletion</h2>
           <p>
-            If you optionally choose to connect your YouTube account inside the FaithSync music player, we
-            request read-only access (<code>youtube.readonly</code>) solely to display your personal YouTube
-            and YouTube Music playlists so you can play worship music during prayer sessions. We do not
-            modify, delete, or share your YouTube data, and you can disconnect at any time inside the player.
-          </p>
-          <p>
-            FaithSync&apos;s use and transfer to any other app of information received from Google APIs adheres
-            to the{' '}
-            <a
-              href="https://developers.google.com/terms/api-services-user-data-policy"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[#FBBF24] underline"
-            >
-              Google API Services User Data Policy
-            </a>
-            , including the Limited Use requirements.
-          </p>
-        </section>
-
-        <section className="space-y-3 text-sm leading-relaxed text-text-secondary">
-          <h2 className="text-base font-extrabold text-text-primary">4. Data Retention &amp; Deletion</h2>
-          <p>
-            You may update your profile, notification permissions, or disconnect external integrations at
-            any time from within FaithSync. To request full account and data deletion, contact the FaithSync
-            support email listed on our app sign-in page.
+            You may update your profile or notification permissions at any time from within FaithSync.
+            To request full account and data deletion, contact the FaithSync support email listed on
+            our app sign-in page.
           </p>
         </section>
       </div>

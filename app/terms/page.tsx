@@ -37,19 +37,10 @@ export default function TermsOfServicePage() {
         </section>
 
         <section className="space-y-3 text-sm leading-relaxed text-text-secondary">
-          <h2 className="text-base font-extrabold text-text-primary">3. Third-Party Services</h2>
+          <h2 className="text-base font-extrabold text-text-primary">3. Account Responsibility</h2>
           <p>
-            Optional YouTube Music playback inside FaithSync uses YouTube&apos;s official player and APIs and is
-            subject to the{' '}
-            <a
-              href="https://www.youtube.com/t/terms"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[#FBBF24] underline"
-            >
-              YouTube Terms of Service
-            </a>
-            .
+            You are responsible for maintaining the security of your FaithSync account credentials and for
+            all activity occurring under your account.
           </p>
         </section>
       </div>

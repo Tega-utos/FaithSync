@@ -19,11 +19,9 @@ import {
   Stop,
   NotePencil,
   House,
-  MusicNotes,
 } from '@phosphor-icons/react'
 import { useTimer, TimerSessionData } from '@/context/TimerContext'
 import { SessionSummaryModal } from '@/components/session/SessionSummaryModal'
-import { StudyMusicPlayer } from '@/components/audio/StudyMusicPlayer'
 import { BIBLE_VERSIONS, getChapter, getVerse, setUserPreferredBibleVersion } from '@/lib/scripture'
 import {
   BibleBookmark,
@@ -150,19 +148,9 @@ export default function BiblePage() {
   // Chapters touched during active study timer
   const [sessionChapters, setSessionChapters] = useState<string[]>([])
 
-  // Standard Clock-In Session Summary Modal & Study Music Mini-Player
+  // Standard Clock-In Session Summary Modal
   const [showSummary, setShowSummary] = useState(false)
   const [summaryData, setSummaryData] = useState<TimerSessionData | null>(null)
-  const [isMusicPlayerOpen, setIsMusicPlayerOpen] = useState(false)
-
-  // Auto-open Music Player after returning from YouTube OAuth connect
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    const params = new URLSearchParams(window.location.search)
-    if (params.get('yt_connected') === '1') {
-      setIsMusicPlayerOpen(true)
-    }
-  }, [])
 
   // Quick Jump Search Modal
   const [isJumpModalOpen, setIsJumpModalOpen] = useState(false)
@@ -649,22 +637,8 @@ export default function BiblePage() {
             })}
           </div>
 
-          {/* Built-in Study Music + Study Timer Controls */}
+          {/* Study Timer Controls */}
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setIsMusicPlayerOpen((prev) => !prev)}
-              className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                isMusicPlayerOpen
-                  ? 'bg-[#FBBF24]/20 border-[#FBBF24] text-[#B38F24] dark:text-[#FBBF24]'
-                  : 'bg-surface border-border text-text-primary hover:border-[#FBBF24]/60'
-              }`}
-              title="YouTube Music"
-            >
-              <MusicNotes size={15} weight={isMusicPlayerOpen ? 'fill' : 'bold'} className="text-[#FBBF24]" />
-              <span>Music</span>
-            </button>
-
             {isStudyTimerActive ? (
               <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#141414] dark:bg-[#1E1B16] border border-[#FBBF24]/50 text-white shadow-sm">
                 <span className="w-2 h-2 rounded-full bg-[#FBBF24] animate-ping" />
@@ -1069,12 +1043,6 @@ export default function BiblePage() {
           </div>
         </div>
       )}
-
-      {/* Collapsible Study Music Mini-Player (YouTube Music & Spotify) */}
-      <StudyMusicPlayer
-        isOpen={isMusicPlayerOpen}
-        onClose={() => setIsMusicPlayerOpen(false)}
-      />
 
       {/* Standard Clock-In Session Summary Modal */}
       <SessionSummaryModal
