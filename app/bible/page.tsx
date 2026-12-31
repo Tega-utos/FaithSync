@@ -155,6 +155,15 @@ export default function BiblePage() {
   const [summaryData, setSummaryData] = useState<TimerSessionData | null>(null)
   const [isMusicPlayerOpen, setIsMusicPlayerOpen] = useState(false)
 
+  // Auto-open Music Player after returning from YouTube OAuth connect
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('yt_connected') === '1') {
+      setIsMusicPlayerOpen(true)
+    }
+  }, [])
+
   // Quick Jump Search Modal
   const [isJumpModalOpen, setIsJumpModalOpen] = useState(false)
   const [jumpQuery, setJumpQuery] = useState('')
@@ -650,7 +659,7 @@ export default function BiblePage() {
                   ? 'bg-[#FBBF24]/20 border-[#FBBF24] text-[#B38F24] dark:text-[#FBBF24]'
                   : 'bg-surface border-border text-text-primary hover:border-[#FBBF24]/60'
               }`}
-              title="Study Music (YouTube Music / Spotify)"
+              title="YouTube Music"
             >
               <MusicNotes size={15} weight={isMusicPlayerOpen ? 'fill' : 'bold'} className="text-[#FBBF24]" />
               <span>Music</span>

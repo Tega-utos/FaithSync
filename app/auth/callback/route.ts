@@ -52,6 +52,16 @@ export async function GET(request: NextRequest) {
       const { data, error: exchangeError } = await supabase.auth.exchangeCodeForSession(code)
       if (!exchangeError && data.session) {
         authUser = data.session.user
+        // Persist Google OAuth provider_token in an httpOnly cookie when present (e.g. YouTube playlist sync)
+        if (data.session.provider_token) {
+          response.cookies.set('fs_yt_access_token', data.session.provider_token, {
+            httpOnly: true,
+            sameSite: 'lax',
+            secure: proto === 'https',
+            path: '/',
+            maxAge: 3500,
+          })
+        }
       } else if (exchangeError) {
         console.error('Callback code exchange error:', exchangeError)
       }

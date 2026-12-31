@@ -9,12 +9,14 @@ export async function updateSession(request: NextRequest) {
 
   const pathname = request.nextUrl.pathname
 
-  // Skip static assets, internal Next.js files, API endpoints, and OAuth callbacks
+  // Skip static assets, internal Next.js files, API endpoints, public legal pages, and OAuth callbacks
   if (
     pathname.startsWith('/_next') ||
     pathname.startsWith('/assets') ||
     pathname.startsWith('/api') ||
     pathname.startsWith('/auth') ||
+    pathname === '/privacy' ||
+    pathname === '/terms' ||
     pathname.includes('.') ||
     pathname === '/favicon.ico'
   ) {

@@ -85,6 +85,15 @@ export default function ClockInPage() {
   const [isBibleReaderOpen, setIsBibleReaderOpen] = useState(false)
   const [isMusicPlayerOpen, setIsMusicPlayerOpen] = useState(false)
 
+  // Auto-open Music Player after returning from YouTube OAuth connect
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('yt_connected') === '1') {
+      setIsMusicPlayerOpen(true)
+    }
+  }, [])
+
   const [showSummary, setShowSummary] = useState(false)
   const [summaryData, setSummaryData] = useState<TimerSessionData | null>(null)
   const [userPrayerTarget, setUserPrayerTarget] = useState(15)
@@ -570,32 +579,36 @@ export default function ClockInPage() {
       <div className="flex flex-col items-center space-y-4 my-auto">
         <ClockInTimerDial session={session} />
 
-        <div className="flex items-center gap-2">
-          {isTimerActive && (
-            <button
-              type="button"
-              onClick={() => setIsBibleReaderOpen(true)}
-              className="px-4 py-2 rounded-full bg-card dark:bg-[#1C1813] border border-border dark:border-[#332E26] hover:border-[#FBBF24] text-xs font-bold text-text-primary dark:text-[#F5F1E8] flex items-center gap-1.5 shadow-xs active:scale-95 transition-all cursor-pointer"
-            >
-              <BookOpen size={15} weight="bold" className="text-[#FBBF24]" />
-              <span>Open Bible</span>
-            </button>
-          )}
+        {(isTimerActive || selectedDiscipline === 'prayer') && (
+          <div className="flex items-center gap-2">
+            {isTimerActive && (
+              <button
+                type="button"
+                onClick={() => setIsBibleReaderOpen(true)}
+                className="px-4 py-2 rounded-full bg-card dark:bg-[#1C1813] border border-border dark:border-[#332E26] hover:border-[#FBBF24] text-xs font-bold text-text-primary dark:text-[#F5F1E8] flex items-center gap-1.5 shadow-xs active:scale-95 transition-all cursor-pointer"
+              >
+                <BookOpen size={15} weight="bold" className="text-[#FBBF24]" />
+                <span>Open Bible</span>
+              </button>
+            )}
 
-          <button
-            type="button"
-            onClick={() => setIsMusicPlayerOpen((prev) => !prev)}
-            className={`px-4 py-2 rounded-full border text-xs font-bold flex items-center gap-1.5 shadow-xs active:scale-95 transition-all cursor-pointer ${
-              isMusicPlayerOpen
-                ? 'bg-[#FBBF24]/20 border-[#FBBF24] text-[#B38F24] dark:text-[#FBBF24]'
-                : 'bg-card dark:bg-[#1C1813] border-border dark:border-[#332E26] hover:border-[#FBBF24] text-text-primary dark:text-[#F5F1E8]'
-            }`}
-            title="Background Worship / Study Music (YT Music & Spotify)"
-          >
-            <MusicNotes size={15} weight={isMusicPlayerOpen ? 'fill' : 'bold'} className="text-[#FBBF24]" />
-            <span>{isTimerActive ? 'Music' : 'Background Music (YT / Spotify)'}</span>
-          </button>
-        </div>
+            {(isTimerActive ? session.discipline === 'prayer' : selectedDiscipline === 'prayer') && (
+              <button
+                type="button"
+                onClick={() => setIsMusicPlayerOpen((prev) => !prev)}
+                className={`px-4 py-2 rounded-full border text-xs font-bold flex items-center gap-1.5 shadow-xs active:scale-95 transition-all cursor-pointer ${
+                  isMusicPlayerOpen
+                    ? 'bg-[#FBBF24]/20 border-[#FBBF24] text-[#B38F24] dark:text-[#FBBF24]'
+                    : 'bg-card dark:bg-[#1C1813] border-border dark:border-[#332E26] hover:border-[#FBBF24] text-text-primary dark:text-[#F5F1E8]'
+                }`}
+                title="YouTube Music"
+              >
+                <MusicNotes size={15} weight={isMusicPlayerOpen ? 'fill' : 'bold'} className="text-[#FBBF24]" />
+                <span>{isTimerActive ? 'Music' : 'YouTube Music'}</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Overnight / Background Cap Check-In Prompt */}
         {isTimerActive && session.backgroundCapReached && (
@@ -675,7 +688,10 @@ export default function ClockInPage() {
       />
 
       <StudyMusicPlayer
-        isOpen={isMusicPlayerOpen}
+        isOpen={
+          isMusicPlayerOpen &&
+          (isTimerActive ? session.discipline === 'prayer' : selectedDiscipline === 'prayer')
+        }
         onClose={() => setIsMusicPlayerOpen(false)}
       />
 
