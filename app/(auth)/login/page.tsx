@@ -224,8 +224,8 @@ function LoginForm() {
         <span>{googleLoading ? 'Connecting...' : 'Sign in with Google'}</span>
       </button>
 
-      {/* Switch to Register */}
-      <div className="text-center pt-1 pb-1">
+      {/* Switch to Register + Legal Links */}
+      <div className="text-center pt-1 pb-1 space-y-2">
         <p className="text-xs text-text-secondary font-medium">
           Don&apos;t have an account?{' '}
           <Link
@@ -234,6 +234,11 @@ function LoginForm() {
           >
             Create one
           </Link>
+        </p>
+        <p className="text-[11px] text-text-muted">
+          <Link href="/privacy" className="hover:underline">Privacy Policy</Link>
+          {' · '}
+          <Link href="/terms" className="hover:underline">Terms &amp; Conditions</Link>
         </p>
       </div>
     </AuthCard>

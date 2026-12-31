@@ -37,6 +37,7 @@ import {
   ShieldCheck,
   ChatCircle,
   Clock,
+  FileText,
 } from '@phosphor-icons/react'
 import { createClient } from '@/lib/supabase/client'
 import { shareOrCopyCode } from '@/lib/utils/syncCodes'
@@ -1278,6 +1279,54 @@ export default function ProfilePage() {
           </div>
           <CaretRight size={16} className="text-text-secondary" />
         </div>
+
+        {/* Legal, Guidelines & Support */}
+        <Link
+          href="/privacy"
+          className="p-4 flex items-center justify-between cursor-pointer hover:bg-surface transition-colors"
+        >
+          <div className="flex items-center gap-3">
+            <FileText size={16} className="text-text-secondary" />
+            <span className="text-xs font-bold text-text-primary">Privacy Policy</span>
+          </div>
+          <CaretRight size={16} className="text-text-secondary" />
+        </Link>
+
+        <Link
+          href="/terms"
+          className="p-4 flex items-center justify-between cursor-pointer hover:bg-surface transition-colors"
+        >
+          <div className="flex items-center gap-3">
+            <FileText size={16} className="text-text-secondary" />
+            <span className="text-xs font-bold text-text-primary">Terms &amp; Conditions</span>
+          </div>
+          <CaretRight size={16} className="text-text-secondary" />
+        </Link>
+
+        <Link
+          href="/guidelines"
+          className="p-4 flex items-center justify-between cursor-pointer hover:bg-surface transition-colors"
+        >
+          <div className="flex items-center gap-3">
+            <Sparkle size={16} className="text-text-secondary" />
+            <span className="text-xs font-bold text-text-primary">Community Guidelines</span>
+          </div>
+          <CaretRight size={16} className="text-text-secondary" />
+        </Link>
+
+        <a
+          href="mailto:teeutos@gmail.com?subject=FaithSync%20Support"
+          className="p-4 flex items-center justify-between cursor-pointer hover:bg-surface transition-colors"
+        >
+          <div className="flex items-center gap-3">
+            <ChatCircle size={16} className="text-text-secondary" />
+            <div>
+              <span className="text-xs font-bold text-text-primary block">Help &amp; Support</span>
+              <span className="text-[10px] text-text-secondary">Contact FaithSync team</span>
+            </div>
+          </div>
+          <CaretRight size={16} className="text-text-secondary" />
+        </a>
 
         {/* Distinct Red-Tinted Log Out Button */}
         <button

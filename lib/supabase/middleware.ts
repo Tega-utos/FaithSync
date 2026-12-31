@@ -17,6 +17,7 @@ export async function updateSession(request: NextRequest) {
     pathname.startsWith('/auth') ||
     pathname === '/privacy' ||
     pathname === '/terms' ||
+    pathname === '/guidelines' ||
     pathname.includes('.') ||
     pathname === '/favicon.ico'
   ) {
