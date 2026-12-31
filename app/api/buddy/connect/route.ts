@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { dispatchServerNotification } from '@/lib/notifications/pushDispatcher'
 
 export async function POST(req: NextRequest) {
   try {
@@ -100,14 +101,18 @@ async function processBuddyConnect(supabase: any, user: { id: string }, targetPr
     )
   }
 
-  // 3. Trinity Limit Rule: Max 3 active buddies
+  // 3. Trinity Limit Rule: Max 3 active permanent buddies (exclude temporary 72h Square connections)
   const { data: activeBuddies } = await supabase
     .from('buddies')
-    .select('id')
+    .select('id, connection_type')
     .or(`user_id.eq.${user.id},buddy_id.eq.${user.id}`)
     .eq('status', 'accepted')
 
-  if (activeBuddies && activeBuddies.length >= 3) {
+  const permanentCount = (activeBuddies || []).filter(
+    (b: any) => b.connection_type !== 'square'
+  ).length
+
+  if (permanentCount >= 3) {
     return NextResponse.json(
       {
         error:
@@ -172,14 +177,17 @@ async function processBuddyConnect(supabase: any, user: { id: string }, targetPr
     })
   }
 
-  // 5. Insert new pending request
-  const { data: newRow, error: insertErr } = await supabase
+  // 5. Insert new pending request (with graceful fallback if connection_type column/constraint differs)
+  let newRow: any = null
+  let insertErr: any = null
+
+  const firstInsert = await supabase
     .from('buddies')
     .insert({
       user_id: user.id,
       buddy_id: targetProfile.id,
       status: 'pending',
-      connection_type: 'sync_code',
+      connection_type: 'permanent',
       permissions: {
         shareHistory: true,
         allowNudge: true,
@@ -189,6 +197,33 @@ async function processBuddyConnect(supabase: any, user: { id: string }, targetPr
     .select('id')
     .single()
 
+  if (!firstInsert.error && firstInsert.data) {
+    newRow = firstInsert.data
+  } else {
+    insertErr = firstInsert.error
+    const fallbackInsert = await supabase
+      .from('buddies')
+      .insert({
+        user_id: user.id,
+        buddy_id: targetProfile.id,
+        status: 'pending',
+        permissions: {
+          shareHistory: true,
+          allowNudge: true,
+          shareLiveSession: true,
+        },
+      })
+      .select('id')
+      .single()
+
+    if (!fallbackInsert.error && fallbackInsert.data) {
+      newRow = fallbackInsert.data
+      insertErr = null
+    } else {
+      insertErr = fallbackInsert.error || insertErr
+    }
+  }
+
   if (insertErr || !newRow) {
     console.error('Buddy request insertion error:', insertErr)
     return NextResponse.json(
@@ -197,22 +232,25 @@ async function processBuddyConnect(supabase: any, user: { id: string }, targetPr
     )
   }
 
-  // 6. Dispatch in-app notification to target user
+  // 6. Dispatch in-app + Web Push notification to target user
   try {
     const { data: senderProf } = await supabase
       .from('profiles')
-      .select('display_name')
+      .select('display_name, username')
       .eq('id', user.id)
-      .single()
+      .maybeSingle()
 
-    const senderName = senderProf?.display_name || 'A Believer'
-    await supabase.from('notifications').insert({
-      user_id: targetProfile.id,
-      sender_id: user.id,
+    const senderName = senderProf?.display_name || senderProf?.username || 'A Believer'
+    await dispatchServerNotification({
+      supabase,
+      senderId: user.id,
+      senderName,
+      targetUserIds: [targetProfile.id],
       type: 'buddy_request',
       title: 'New Buddy Request',
-      text: `**${senderName}** sent you an accountability buddy request!`,
-      route_url: '/sync',
+      message: `${senderName} sent you an accountability buddy request!`,
+      url: '/sync',
+      icon: 'user_plus',
     })
   } catch {}
 

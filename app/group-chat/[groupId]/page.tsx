@@ -125,6 +125,8 @@ import { ScripturePicker, ScriptureSelection } from '@/components/scripture/Scri
 import { getVerse } from '@/lib/scripture'
 import { ScriptureText } from '@/components/scripture/ScriptureText'
 import { useWebRTCAudio } from '@/hooks/useWebRTCAudio'
+import { compressChatImage } from '@/lib/utils/imageCompress'
+import { markChatAsRead } from '@/lib/utils/chatUnread'
 
 export default function GroupChatPage() {
   const params = useParams()
@@ -159,6 +161,7 @@ export default function GroupChatPage() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [selectedImage, setSelectedImage] = useState<string | null>(null)
   const [isUploadingImage, setIsUploadingImage] = useState(false)
+  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null)
 
   // Clock-in Setup Modal & Scheduling
   const [isInviteModalOpen, setIsInviteModalOpen] = useState(false)
@@ -475,7 +478,10 @@ export default function GroupChatPage() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
+    if (groupId) {
+      markChatAsRead(`group:${groupId}`)
+    }
+  }, [messages, groupId])
 
   // Server-Anchored Wall-Clock Live Timer (survives tab switches, completes cleanly at target)
   useEffect(() => {
@@ -628,8 +634,9 @@ export default function GroupChatPage() {
   }
 
   // Handle Image File Selection (PNG, JPG, WebP)
-  const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
     if (!file.type.startsWith('image/')) {
       setToastMessage('Please select an image file')
@@ -637,12 +644,13 @@ export default function GroupChatPage() {
       return
     }
 
-    const reader = new FileReader()
-    reader.onload = () => {
-      setSelectedImage(reader.result as string)
+    try {
+      const compressed = await compressChatImage(file, 1080, 0.78)
+      setSelectedImage(compressed)
+    } catch {
+      setToastMessage('Could not process that image. Please try another photo.')
+      setTimeout(() => setToastMessage(null), 3000)
     }
-    reader.readAsDataURL(file)
-    e.target.value = ''
   }
 
   // Send Picture via Group Chat
@@ -1372,6 +1380,16 @@ export default function GroupChatPage() {
             prevMsg.message_type !== 'clockin_invite' &&
             msgDate.getTime() - (prevDate?.getTime() || 0) < 5 * 60 * 1000
 
+          const nextMsg = idx < messages.length - 1 ? messages[idx + 1] : null
+          const nextDate = nextMsg ? new Date(nextMsg.created_at) : null
+          const isLastInSenderGroup =
+            !nextMsg ||
+            nextMsg.sender_id !== msg.sender_id ||
+            nextMsg.message_type === 'system' ||
+            nextMsg.message_type === 'clockin_invite' ||
+            (nextDate ? nextDate.getTime() - msgDate.getTime() >= 5 * 60 * 1000 : true) ||
+            (nextDate ? nextDate.toDateString() !== msgDate.toDateString() : true)
+
           const todayStr = new Date().toDateString()
           const yesterday = new Date()
           yesterday.setDate(yesterday.getDate() - 1)
@@ -1602,11 +1620,7 @@ export default function GroupChatPage() {
                       src={imgUrl}
                       alt="Shared picture"
                       className="w-full max-h-72 object-cover rounded-2xl cursor-pointer hover:opacity-95 transition-opacity"
-                      onClick={() => {
-                        if (typeof window !== 'undefined') {
-                          window.open(imgUrl, '_blank')
-                        }
-                      }}
+                      onClick={() => setLightboxImageUrl(imgUrl)}
                     />
                   </div>
                   {!isMe && isHostUser && (
@@ -1748,9 +1762,11 @@ export default function GroupChatPage() {
                     </button>
                   )}
                 </div>
-                <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-1 px-1.5 font-mono-tabular">
-                  {timeLabel}
-                </span>
+                {isLastInSenderGroup && (
+                  <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-1 px-1.5 font-mono-tabular">
+                    {timeLabel}
+                  </span>
+                )}
               </div>
             </React.Fragment>
           )
@@ -2888,6 +2904,40 @@ export default function GroupChatPage() {
               Done
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Fullscreen In-App Photo Lightbox */}
+      {lightboxImageUrl && (
+        <div
+          className="fixed inset-0 z-[80] bg-black/95 backdrop-blur-md flex flex-col items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => setLightboxImageUrl(null)}
+        >
+          <div className="absolute top-4 right-4 flex items-center gap-2 z-10">
+            <a
+              href={lightboxImageUrl}
+              download={`faithsync-photo-${Date.now()}.jpg`}
+              onClick={(e) => e.stopPropagation()}
+              className="px-3 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-bold transition-colors"
+            >
+              Save
+            </a>
+            <button
+              type="button"
+              onClick={() => setLightboxImageUrl(null)}
+              className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer transition-colors"
+              aria-label="Close image"
+            >
+              <X size={18} weight="bold" />
+            </button>
+          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={lightboxImageUrl}
+            alt="Full size shared photo"
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-full max-h-[85vh] object-contain rounded-2xl shadow-2xl"
+          />
         </div>
       )}
 

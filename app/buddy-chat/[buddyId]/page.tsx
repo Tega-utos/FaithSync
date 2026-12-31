@@ -64,6 +64,8 @@ import { ScripturePicker, ScriptureSelection } from '@/components/scripture/Scri
 import { getVerse } from '@/lib/scripture'
 import { ScriptureText } from '@/components/scripture/ScriptureText'
 import { useWebRTCAudio } from '@/hooks/useWebRTCAudio'
+import { compressChatImage } from '@/lib/utils/imageCompress'
+import { markChatAsRead } from '@/lib/utils/chatUnread'
 
 const DASH_ARRAY = 565.48
 
@@ -229,6 +231,7 @@ export default function BuddyChatPage() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [selectedImage, setSelectedImage] = useState<string | null>(null)
   const [isUploadingImage, setIsUploadingImage] = useState(false)
+  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null)
 
   // Permissions in Settings Modal
   const [shareHistory, setShareHistory] = useState(true)
@@ -570,7 +573,10 @@ export default function BuddyChatPage() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
+    if (buddyId) {
+      markChatAsRead(`buddy:${buddyId}`)
+    }
+  }, [messages, buddyId])
 
   // Server-Anchored Wall-Clock Live Timer (survives tab switches, completes cleanly at target)
   useEffect(() => {
@@ -713,9 +719,10 @@ export default function BuddyChatPage() {
     }
   }
 
-  // Handle Image File Selection (PNG, JPG, WebP)
-  const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Handle Image File Selection (PNG, JPG, WebP) with automatic compression so photos always save reliably
+  const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
     if (!file.type.startsWith('image/')) {
       setToastMessage('Please select an image file')
@@ -723,13 +730,13 @@ export default function BuddyChatPage() {
       return
     }
 
-    const reader = new FileReader()
-    reader.onload = () => {
-      setSelectedImage(reader.result as string)
+    try {
+      const compressed = await compressChatImage(file, 1080, 0.78)
+      setSelectedImage(compressed)
+    } catch {
+      setToastMessage('Could not process that image. Please try another photo.')
+      setTimeout(() => setToastMessage(null), 3000)
     }
-    reader.readAsDataURL(file)
-    // Reset file input value so same file can be re-selected if cancelled
-    e.target.value = ''
   }
 
   // Send Picture via Chat
@@ -1468,22 +1475,13 @@ export default function BuddyChatPage() {
               )}
             </div>
 
-            <div className="truncate">
-              <div className="flex items-center gap-1.5">
-                <h2 className="text-sm font-black text-text-primary truncate max-w-[140px] sm:max-w-[200px]">
-                  {buddyName}
-                </h2>
-                <span className="flex items-center gap-0.5 text-[10px] font-black font-mono-tabular text-[#234537] dark:text-emerald-400 bg-[#EBF3EE] dark:bg-emerald-950/30 px-1.5 py-0.5 rounded-md border border-[#234537]/25 dark:border-emerald-700/30 shrink-0">
-                  <Fire size={11} weight="fill" className="text-[#234537] dark:text-emerald-400" />
-                  {buddyStreak}
-                </span>
-              </div>
-              {/* Real-time Status Indicator */}
-              <p className="text-[10px] text-text-secondary flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                <span>{buddyLastSeen}</span>
-                <span>•</span>
-                <span className="truncate max-w-[100px]">{buddyChurch}</span>
+            <div className="min-w-0">
+              <h2 className="text-sm font-extrabold text-text-primary truncate max-w-[155px] sm:max-w-[220px]">
+                {buddyName}
+              </h2>
+              <p className="text-[11px] text-text-secondary flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                <span className="truncate">{buddyLastSeen}</span>
               </p>
             </div>
           </Link>
@@ -1709,6 +1707,17 @@ export default function BuddyChatPage() {
             prevMsg.message_type !== 'clockin_invite' &&
             prevMsg.message_type !== 'nudge' &&
             msgDate.getTime() - (prevDate?.getTime() || 0) < 5 * 60 * 1000
+
+          const nextMsg = idx < messages.length - 1 ? messages[idx + 1] : null
+          const nextDate = nextMsg ? new Date(nextMsg.created_at) : null
+          const isLastInSenderGroup =
+            !nextMsg ||
+            nextMsg.sender_id !== msg.sender_id ||
+            nextMsg.message_type === 'system' ||
+            nextMsg.message_type === 'clockin_invite' ||
+            nextMsg.message_type === 'nudge' ||
+            (nextDate ? nextDate.getTime() - msgDate.getTime() >= 5 * 60 * 1000 : true) ||
+            (nextDate ? nextDate.toDateString() !== msgDate.toDateString() : true)
 
           const todayStr = new Date().toDateString()
           const yesterday = new Date()
@@ -1975,16 +1984,14 @@ export default function BuddyChatPage() {
                       src={imgUrl}
                       alt="Shared picture"
                       className="w-full max-h-72 object-cover rounded-2xl cursor-pointer hover:opacity-95 transition-opacity"
-                      onClick={() => {
-                        if (typeof window !== 'undefined') {
-                          window.open(imgUrl, '_blank')
-                        }
-                      }}
+                      onClick={() => setLightboxImageUrl(imgUrl)}
                     />
                   </div>
-                  <span className="text-[10px] text-text-muted mt-1 px-1.5 font-mono-tabular">
-                    {timeLabel}
-                  </span>
+                  {isLastInSenderGroup && (
+                    <span className="text-[10px] text-text-muted mt-1 px-1.5 font-mono-tabular">
+                      {timeLabel}
+                    </span>
+                  )}
                 </div>
               </React.Fragment>
             )
@@ -2070,9 +2077,11 @@ export default function BuddyChatPage() {
                 >
                   <p className="whitespace-pre-line break-words">{msg.content}</p>
                 </div>
-                <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-1 px-1.5 font-mono-tabular">
-                  {timeLabel}
-                </span>
+                {isLastInSenderGroup && (
+                  <span className="text-[10px] text-text-muted dark:text-neutral-400 mt-1 px-1.5 font-mono-tabular">
+                    {timeLabel}
+                  </span>
+                )}
               </div>
             </React.Fragment>
           )
@@ -2926,6 +2935,40 @@ export default function BuddyChatPage() {
           </div>
         )
       })()}
+
+      {/* Fullscreen In-App Photo Lightbox (works reliably on all browsers & mobile for saved photos) */}
+      {lightboxImageUrl && (
+        <div
+          className="fixed inset-0 z-[80] bg-black/95 backdrop-blur-md flex flex-col items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => setLightboxImageUrl(null)}
+        >
+          <div className="absolute top-4 right-4 flex items-center gap-2 z-10">
+            <a
+              href={lightboxImageUrl}
+              download={`faithsync-photo-${Date.now()}.jpg`}
+              onClick={(e) => e.stopPropagation()}
+              className="px-3 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-bold transition-colors"
+            >
+              Save
+            </a>
+            <button
+              type="button"
+              onClick={() => setLightboxImageUrl(null)}
+              className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer transition-colors"
+              aria-label="Close image"
+            >
+              <X size={18} weight="bold" />
+            </button>
+          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={lightboxImageUrl}
+            alt="Full size shared photo"
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-full max-h-[85vh] object-contain rounded-2xl shadow-2xl"
+          />
+        </div>
+      )}
 
       {/* Confirmation Modal to End Session */}
       {showEndConfirm && (

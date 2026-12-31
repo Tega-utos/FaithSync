@@ -65,7 +65,17 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json()
-    const { action, targetUserId, targetUserIds, groupId, type, title, message, url } = body
+    const {
+      action,
+      targetUserId,
+      targetUserIds,
+      groupId,
+      notifyPermanentBuddies,
+      type,
+      title,
+      message,
+      url,
+    } = body
 
     // 1. Web Push Subscription Registration
     if (action === 'subscribe') {
@@ -96,14 +106,23 @@ export async function POST(req: NextRequest) {
       ? [targetUserId]
       : []
 
-    if (targets.length === 0 && !groupId) {
-      return NextResponse.json({ error: 'targetUserIds or groupId required' }, { status: 400 })
+    if (targets.length === 0 && !groupId && !notifyPermanentBuddies) {
+      return NextResponse.json(
+        { error: 'targetUserIds, groupId, or notifyPermanentBuddies required' },
+        { status: 400 }
+      )
     }
 
     const senderName = await resolveSenderDisplayName(supabase, user)
 
     let notifTitle = title || 'FaithSync Notification'
-    let notifBody = message || 'You have a new devotion alert.'
+    let notifBody = (message || 'You have a new devotion alert.').replace(/\bYour buddy\b/gi, senderName)
+    if (notifyPermanentBuddies && type === 'buddy_clockin_completed' && !notifBody.includes(senderName)) {
+      notifBody = `🎉 ${senderName} ${notifBody.replace(/^🎉\s*/, '').toLowerCase()}`
+      notifTitle = `${senderName} Completed Devotion`
+    } else if (notifyPermanentBuddies && type === 'buddy_clockin_started') {
+      notifTitle = `${senderName} Clocked In`
+    }
     let routeUrl = url
     let notifIcon = 'bell'
 
@@ -170,6 +189,21 @@ export async function POST(req: NextRequest) {
     }
 
     if (!routeUrl) routeUrl = '/sync'
+
+    // If notifyPermanentBuddies is requested (e.g. personal solo clock-in start/complete),
+    // resolve accepted permanent buddies (excluding 72h Square connections)
+    if (notifyPermanentBuddies && targets.length === 0) {
+      const { data: buddyRows } = await (supabase.from('buddies') as any)
+        .select('user_id, buddy_id, connection_type, status')
+        .or(`user_id.eq.${user.id},buddy_id.eq.${user.id}`)
+        .eq('status', 'accepted')
+
+      ;(buddyRows || []).forEach((b: any) => {
+        if (b.connection_type === 'square') return
+        const partnerId = b.user_id === user.id ? b.buddy_id : b.user_id
+        if (partnerId) targets.push(partnerId)
+      })
+    }
 
     // If group target, resolve group member IDs
     if (groupId && targets.length === 0) {

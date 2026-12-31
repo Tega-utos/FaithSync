@@ -2,51 +2,53 @@
 
 import { useTheme } from 'next-themes'
 import { useState, useEffect } from 'react'
-import { Sun, Moon, Desktop } from '@phosphor-icons/react'
-
-const THEMES = ['system', 'light', 'dark'] as const
+import { Sun, Moon } from '@phosphor-icons/react'
 
 export function ThemeToggle({ className = '' }: { className?: string }) {
-  const { theme, setTheme } = useTheme()
+  const { resolvedTheme, setTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
 
   useEffect(() => setMounted(true), [])
 
+  // Keep data-theme attribute synced with next-themes resolvedTheme on mount & changes
+  useEffect(() => {
+    if (!mounted || !resolvedTheme) return
+    try {
+      document.documentElement.setAttribute(
+        'data-theme',
+        resolvedTheme === 'dark' ? 'dark' : 'light'
+      )
+    } catch {}
+  }, [mounted, resolvedTheme])
+
   if (!mounted) {
-    // Render a placeholder with same dimensions to avoid layout shift
     return <div className={`w-8 h-8 rounded-full bg-transparent ${className}`} />
   }
 
-  const currentIndex = THEMES.indexOf(theme as (typeof THEMES)[number])
-  const nextTheme = THEMES[(currentIndex + 1) % THEMES.length]
-
-  const Icon = theme === 'dark' ? Moon : theme === 'light' ? Sun : Desktop
-
-  const label =
-    theme === 'dark' ? 'Dark mode' : theme === 'light' ? 'Light mode' : 'System'
+  const isDark = resolvedTheme === 'dark'
+  const nextTheme = isDark ? 'light' : 'dark'
 
   const handleToggle = () => {
     setTheme(nextTheme)
     try {
       localStorage.setItem('faithsync_theme', nextTheme)
-      const isDark =
-        nextTheme === 'dark' ||
-        (nextTheme === 'system' &&
-          typeof window !== 'undefined' &&
-          window.matchMedia('(prefers-color-scheme: dark)').matches)
-      document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light')
-    } catch (_) {}
+      document.documentElement.setAttribute('data-theme', nextTheme)
+    } catch {}
   }
 
   return (
     <button
       type="button"
       onClick={handleToggle}
-      className={`relative p-1.5 rounded-full transition-colors hover:bg-subtle text-text-secondary ${className}`}
-      aria-label={`Theme: ${label}. Click for ${nextTheme}`}
-      title={`${label} — click for ${nextTheme}`}
+      className={`relative p-1.5 rounded-full transition-colors hover:bg-subtle text-text-secondary hover:text-text-primary cursor-pointer ${className}`}
+      aria-label={isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+      title={isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
     >
-      <Icon size={18} weight={theme === 'system' ? 'regular' : 'fill'} />
+      {isDark ? (
+        <Sun size={18} weight="fill" className="text-[#FBBF24]" />
+      ) : (
+        <Moon size={18} weight="fill" />
+      )}
     </button>
   )
 }

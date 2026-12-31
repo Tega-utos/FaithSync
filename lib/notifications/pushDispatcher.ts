@@ -132,6 +132,43 @@ async function insertInAppNotifications(
   return { ok: false, error: third.error }
 }
 
+function getPreferenceKeyForNotificationType(type: string): string | null {
+  switch (type) {
+    case 'nudge':
+      return 'notifBuddyNudges'
+    case 'buddy_clockin_completed':
+      return 'notifBuddyClockins'
+    case 'buddy_clockin_started':
+    case 'clockin_invite':
+    case 'timer_invite':
+      return 'notifBuddyLiveSessions'
+    case 'buddy_scheduled_clockin':
+      return 'notifBuddyScheduled'
+    case 'group_message':
+    case 'group_clockin_started':
+    case 'group_clockin_completed':
+    case 'group_invite':
+    case 'group_session':
+    case 'wave':
+      return 'notifGroupActivity'
+    case 'square_comment':
+    case 'square_reaction':
+      return 'notifSquareComments'
+    case 'intercession_connected':
+    case 'intercession_completed':
+    case 'square_connect_request':
+    case 'square_connect_accepted':
+      return 'notifIntercessions'
+    case 'streak_at_risk':
+    case 'streak_milestone':
+      return 'notifStreakReminders'
+    case 'daily_reminder':
+      return 'notifDailyReminders'
+    default:
+      return null
+  }
+}
+
 export async function dispatchServerNotification({
   supabase,
   senderId,
@@ -143,8 +180,35 @@ export async function dispatchServerNotification({
   url,
   icon,
 }: DispatchNotificationParams) {
-  const uniqueTargets = Array.from(new Set((targetUserIds || []).filter(Boolean)))
+  let uniqueTargets = Array.from(new Set((targetUserIds || []).filter(Boolean)))
   if (uniqueTargets.length === 0) return { success: true, count: 0, inAppSaved: false, pushSent: 0 }
+
+  // Respect each recipient's per-category Notification Preferences (Profile -> Notifications)
+  const prefKey = getPreferenceKeyForNotificationType(type)
+  if (prefKey) {
+    try {
+      const { data: targetProfiles } = await (supabase.from('profiles') as any)
+        .select('id, preferences')
+        .in('id', uniqueTargets)
+
+      if (Array.isArray(targetProfiles) && targetProfiles.length > 0) {
+        const mutedIds = new Set<string>()
+        targetProfiles.forEach((p: any) => {
+          const prefs = p?.preferences || {}
+          if (prefs[prefKey] === false) {
+            mutedIds.add(p.id)
+          }
+        })
+        if (mutedIds.size > 0) {
+          uniqueTargets = uniqueTargets.filter((id) => !mutedIds.has(id))
+        }
+      }
+    } catch {}
+  }
+
+  if (uniqueTargets.length === 0) {
+    return { success: true, count: 0, inAppSaved: false, pushSent: 0 }
+  }
 
   const routeUrl = url || '/sync'
   const notifIcon = icon || 'bell'

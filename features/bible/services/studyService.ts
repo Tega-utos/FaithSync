@@ -235,7 +235,13 @@ export async function loadBibleStudyState(): Promise<{
       : { ...fallbackState.lastRead, version: preferredVersion }
 
     const dailyStudyTargetMins =
-      Number(prefs?.targets?.study_minutes || prefs?.targets?.word_minutes) || 15
+      Number(
+        prefs?.studyTarget ||
+        prefs?.wordTarget ||
+        prefs?.targets?.study ||
+        prefs?.targets?.study_minutes ||
+        prefs?.targets?.word_minutes
+      ) || 15
 
     const startOfToday = new Date()
     startOfToday.setHours(0, 0, 0, 0)

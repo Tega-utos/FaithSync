@@ -67,8 +67,16 @@ export async function fetchHistoryData(
   }
 
   const prefs = (profile?.preferences as any) || {}
-  const pTarget = prefs.prayerTarget || prefs.targets?.prayer || 15
-  const sTarget = prefs.studyTarget || prefs.wordTarget || prefs.targets?.study || 15
+  const pTarget =
+    Number(prefs.prayerTarget || prefs.targets?.prayer || prefs.targets?.prayer_minutes) || 15
+  const sTarget =
+    Number(
+      prefs.studyTarget ||
+      prefs.wordTarget ||
+      prefs.targets?.study ||
+      prefs.targets?.study_minutes ||
+      prefs.targets?.word_minutes
+    ) || 15
 
   // Calculate calendar month bounds
   const daysInMonth = new Date(year, month, 0).getDate()
@@ -105,7 +113,7 @@ export async function fetchHistoryData(
     (profile?.created_at ? getLocalDateKey(profile.created_at) : null) ||
     getLocalDateKey(now)
 
-  const sessions = sessionsRes.data || []
+  const sessions = (sessionsRes.data || []).filter((s: any) => s.type !== 'group')
 
   interface DayAgg {
     prayerSecs: number
@@ -214,12 +222,9 @@ export async function fetchHistoryData(
     const prayerTargetForDay = historicalTargets.prayerTarget || pTarget
     const studyTargetForDay = historicalTargets.studyTarget || sTarget
 
-    const isPrayerMet =
-      agg.hasCompletedPrayerSession ||
-      (prayerTargetForDay > 0 && prayerMinutes >= prayerTargetForDay)
-    const isStudyMet =
-      agg.hasCompletedStudySession ||
-      (studyTargetForDay > 0 && studyMinutes >= studyTargetForDay)
+    // Strict cumulative accounting: a target is only met when cumulative minutes reach the day's target
+    const isPrayerMet = prayerTargetForDay > 0 && prayerMinutes >= prayerTargetForDay
+    const isStudyMet = studyTargetForDay > 0 && studyMinutes >= studyTargetForDay
 
     let status: 'Complete' | 'In Progress' | 'Missed' | 'Pending'
     if (isFuture) {

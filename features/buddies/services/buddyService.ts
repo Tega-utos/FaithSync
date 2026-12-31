@@ -2,6 +2,7 @@ import { createClient } from '@/lib/supabase/client'
 import { normalizeCode } from '@/lib/utils/syncCodes'
 import { getMemoryCache, setMemoryCache, invalidateMemoryCache } from '@/lib/cache/clientCache'
 import { getDevotionState } from '@/lib/devotionSync'
+import { getChatLastReadAt } from '@/lib/utils/chatUnread'
 
 export interface BuddyProfile {
   id: string
@@ -32,6 +33,7 @@ export interface BuddyConnectionItem {
   liveDurationMins?: number
   lastActive?: string
   lastMessage?: string
+  unreadCount?: number
 }
 
 export interface BuddyChatMessage {
@@ -374,11 +376,20 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
     ])
 
     const latestMsgByPartner = new Map<string, any>()
+    const unreadByPartner = new Map<string, number>()
     if (recentMsgsRes?.data) {
       for (const m of recentMsgsRes.data) {
         const otherId = m.sender_id === currentUserId ? m.recipient_id : m.sender_id
-        if (otherId && !latestMsgByPartner.has(otherId)) {
+        if (!otherId) continue
+        if (!latestMsgByPartner.has(otherId)) {
           latestMsgByPartner.set(otherId, m)
+        }
+        if (m.sender_id === otherId && m.message_type !== 'system') {
+          const lastReadMs = getChatLastReadAt(`buddy:${otherId}`)
+          const createdMs = new Date(m.created_at).getTime()
+          if (lastReadMs > 0 && createdMs > lastReadMs) {
+            unreadByPartner.set(otherId, (unreadByPartner.get(otherId) || 0) + 1)
+          }
         }
       }
     }
@@ -520,6 +531,7 @@ export async function getMyBuddies(currentUserId: string, forceFresh = false): P
         liveDurationMins: liveInfo?.durationMins,
         lastActive: isLive ? 'Live now' : 'Offline',
         lastMessage: formatBuddyPreview(latestMsgByPartner.get(partnerId)),
+        unreadCount: unreadByPartner.get(partnerId) || 0,
       }
 
       if (row.status === 'accepted') {

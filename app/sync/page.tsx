@@ -45,6 +45,7 @@ interface BuddyItem {
   liveDurationMins?: number
   lastActive: string
   lastMessage: string
+  unreadCount?: number
 }
 
 interface IncomingRequestItem {
@@ -271,6 +272,7 @@ export default function SyncPage() {
       liveDurationMins: c.liveDurationMins,
       lastActive: isLive ? 'Live now' : isOnlineNow ? 'Online' : 'Offline',
       lastMessage: c.lastMessage || 'Altar ready — tap to check in together',
+      unreadCount: c.unreadCount || 0,
     }
   })
 
@@ -743,6 +745,11 @@ export default function SyncPage() {
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0 ml-2">
+                          {(buddy.unreadCount || 0) > 0 && !isLive && (
+                            <span className="min-w-5 h-5 px-1.5 rounded-full bg-[#EA2C26] text-white text-[10px] font-black flex items-center justify-center shadow-xs">
+                              {(buddy.unreadCount || 0) > 9 ? '9+' : buddy.unreadCount}
+                            </span>
+                          )}
                           {isLive && (
                             <span className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs flex items-center gap-1 shrink-0">
                               <Fire size={13} weight="fill" className="text-amber-300" />
@@ -961,7 +968,12 @@ export default function SyncPage() {
                         <h3 className="text-sm font-bold text-text-primary group-hover:text-[#FBBF24] transition-colors">
                           {group.name}
                         </h3>
-                        {group.isLive && (
+                        {(group.unreadCount || 0) > 0 && !group.isLive && (
+                        <span className="min-w-5 h-5 px-1.5 rounded-full bg-[#EA2C26] text-white text-[10px] font-black flex items-center justify-center shadow-xs">
+                          {(group.unreadCount || 0) > 9 ? '9+' : group.unreadCount}
+                        </span>
+                      )}
+                      {group.isLive && (
                           <span className="px-1.5 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-500/20 text-[9px] font-extrabold flex items-center gap-1 animate-pulse">
                             <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
                             LIVE NOW
@@ -1002,6 +1014,11 @@ export default function SyncPage() {
                           <Copy size={11} weight="bold" />
                         )}
                       </button>
+                      {(group.unreadCount || 0) > 0 && !group.isLive && (
+                        <span className="min-w-5 h-5 px-1.5 rounded-full bg-[#EA2C26] text-white text-[10px] font-black flex items-center justify-center shadow-xs">
+                          {(group.unreadCount || 0) > 9 ? '9+' : group.unreadCount}
+                        </span>
+                      )}
                       {group.isLive && (
                         <span className="px-2.5 py-1 rounded-xl bg-rose-600 text-white text-[10px] font-black shadow-xs flex items-center gap-1">
                           <Fire size={12} weight="fill" className="text-amber-300" />

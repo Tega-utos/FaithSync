@@ -84,6 +84,44 @@ export default function ClockInPage() {
 
   const [showSummary, setShowSummary] = useState(false)
   const [summaryData, setSummaryData] = useState<TimerSessionData | null>(null)
+  const [userPrayerTarget, setUserPrayerTarget] = useState(15)
+  const [userStudyTarget, setUserStudyTarget] = useState(15)
+
+  // Load user's actual configured daily Prayer & Study targets
+  useEffect(() => {
+    let mounted = true
+    async function loadConfiguredTargets() {
+      try {
+        const supabase = createClient()
+        const { data: { user } } = await supabase.auth.getUser()
+        if (!user || !mounted) return
+        const { data: prof } = await supabase
+          .from('profiles')
+          .select('preferences')
+          .eq('id', user.id)
+          .maybeSingle()
+        const prefs = (prof?.preferences as any) || {}
+        const pTarget =
+          Number(prefs.prayerTarget || prefs.targets?.prayer || prefs.targets?.prayer_minutes) || 15
+        const sTarget =
+          Number(
+            prefs.studyTarget ||
+            prefs.wordTarget ||
+            prefs.targets?.study ||
+            prefs.targets?.study_minutes ||
+            prefs.targets?.word_minutes
+          ) || 15
+        if (mounted) {
+          setUserPrayerTarget(pTarget)
+          setUserStudyTarget(sTarget)
+        }
+      } catch {}
+    }
+    loadConfiguredTargets()
+    return () => {
+      mounted = false
+    }
+  }, [])
 
   const isRunning = state === 'RUNNING'
   const isPaused = state === 'PAUSED'
@@ -173,7 +211,9 @@ export default function ClockInPage() {
     // Request permission in context
     requestSessionNotificationPermission()
 
-    const targetMinutes = focusMode === 'timeline' ? timelineTotalMins : 15
+    const configuredTarget =
+      selectedDiscipline === 'prayer' ? userPrayerTarget : userStudyTarget
+    const targetMinutes = focusMode === 'timeline' ? timelineTotalMins : configuredTarget
     const focusText = focusMode === 'timeline' ? `${timelineSegments.length} Guided Segments` : focusInput
 
     if (focusMode === 'timeline') {
@@ -191,7 +231,7 @@ export default function ClockInPage() {
       startTimer(
         selectedDiscipline,
         'stopwatch',
-        15,
+        configuredTarget,
         focusInput,
         'Seeking',
         'quick',
@@ -221,6 +261,23 @@ export default function ClockInPage() {
         if (activeRow?.id) {
           activeSessionIdRef.current = activeRow.id
         }
+
+        // Notify accepted permanent buddies that you started a personal clock-in (respects each buddy's toggle!)
+        const { data: { session: authSession } } = await supabase.auth.getSession()
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+        if (authSession?.access_token) headers['Authorization'] = `Bearer ${authSession.access_token}`
+        const discLabel = selectedDiscipline === 'prayer' ? 'Prayer' : 'Scripture Study'
+        fetch('/api/notifications/push', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            notifyPermanentBuddies: true,
+            type: 'buddy_clockin_started',
+            title: 'Buddy Clocked In',
+            message: `🔥 Your buddy just started a ${targetMinutes}m personal ${discLabel} session!`,
+            url: `/buddy-chat/${user.id}`,
+          }),
+        }).catch(() => {})
       }
     } catch (e) {
       console.warn('Active session write note:', e)

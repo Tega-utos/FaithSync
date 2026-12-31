@@ -66,10 +66,10 @@ export async function GET(req: NextRequest) {
 
     if (error) {
       console.error('Search query error:', error)
-      // Fallback: simple query without complex OR clause
+      // Fallback: simple query without complex OR clause (real schema columns only)
       const { data: fallbackProfiles } = await supabase
         .from('profiles')
-        .select('id, display_name, full_name, username, avatar_url, buddy_code, church, preferences, email')
+        .select('id, display_name, username, avatar_url, buddy_code, church, preferences')
         .neq('id', user.id)
         .limit(60)
 

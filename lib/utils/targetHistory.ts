@@ -44,16 +44,38 @@ export function getTargetsForDate(
   const todayKey = getLocalDateKey()
   const isPastDay = dateKey < todayKey
 
+  const currentPrayer =
+    Number(
+      prefs?.prayerTarget ||
+      prefs?.targets?.prayer ||
+      prefs?.targets?.prayer_minutes ||
+      defaultPrayer
+    ) || 15
+  const currentStudy =
+    Number(
+      prefs?.studyTarget ||
+      prefs?.wordTarget ||
+      prefs?.targets?.study ||
+      prefs?.targets?.study_minutes ||
+      prefs?.targets?.word_minutes ||
+      defaultStudy
+    ) || 15
+
+  // TODAY (or future): ALWAYS honor the user's active configured targets — never shrink to 15m from a session or old lock
+  if (!isPastDay) {
+    return { prayerTarget: currentPrayer, studyTarget: currentStudy, isFixed: false }
+  }
+
   if (!prefs) {
     if (dayMetrics && (dayMetrics.recordedPrayerTarget || dayMetrics.recordedStudyTarget)) {
       const pT = dayMetrics.recordedPrayerTarget || defaultPrayer
       const sT = dayMetrics.recordedStudyTarget || defaultStudy
-      return { prayerTarget: pT, studyTarget: sT, isFixed: isPastDay }
+      return { prayerTarget: pT, studyTarget: sT, isFixed: true }
     }
-    return { prayerTarget: defaultPrayer, studyTarget: defaultStudy, isFixed: isPastDay }
+    return { prayerTarget: defaultPrayer, studyTarget: defaultStudy, isFixed: true }
   }
 
-  // 1. Check permanently locked/recorded day target (daily_targets, completed_dates, or daily_targets_history)
+  // 1. Check permanently locked/recorded PAST day target (daily_targets, completed_dates, or daily_targets_history)
   const lockedRecord =
     prefs.daily_targets?.[dateKey] ||
     prefs.dailyTargets?.[dateKey] ||

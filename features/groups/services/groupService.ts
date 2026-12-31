@@ -2,6 +2,7 @@ import { createClient } from '@/lib/supabase/client'
 import { normalizeCode, generateUnambiguousCode } from '@/lib/utils/syncCodes'
 import { getMemoryCache, setMemoryCache } from '@/lib/cache/clientCache'
 import { getDevotionState } from '@/lib/devotionSync'
+import { getChatLastReadAt } from '@/lib/utils/chatUnread'
 
 export interface GroupItem {
   id: string
@@ -14,6 +15,7 @@ export interface GroupItem {
   isLive: boolean
   activeTimeToday: string
   lastMessage?: string
+  unreadCount?: number
 }
 
 export interface GroupChatMessage {
@@ -50,33 +52,16 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
   const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
 
   try {
-    const [groupsRes, membersRes, liveSessionsRes, liveMessagesRes, liveGroupMessagesRes, recentGroupMsgsRes] = await Promise.all([
+    const [groupsRes, membersRes, recentGroupMsgsRes] = await Promise.all([
       supabase
         .from('groups')
         .select('id, name, category, church, code, guidelines, is_private, created_by, created_at')
         .order('created_at', { ascending: false }),
       supabase.from('group_members').select('group_id, user_id'),
-      supabase
-        .from('sessions')
-        .select('id, group_id, type, started_at')
-        .eq('is_complete', false)
-        .not('group_id', 'is', null)
-        .gte('started_at', twoHoursAgo),
-      supabase
-        .from('messages')
-        .select('id, group_id, meta, created_at')
-        .eq('message_type', 'clockin_invite')
-        .not('group_id', 'is', null)
-        .gte('created_at', twoHoursAgo),
-      supabase
-        .from('group_messages')
-        .select('id, group_id, meta, created_at')
-        .eq('message_type', 'clockin_invite')
-        .gte('created_at', twoHoursAgo),
       (supabase.from('group_messages') as any)
-        .select('id, group_id, content, message_type, meta, created_at')
+        .select('id, group_id, sender_id, content, message_type, meta, created_at')
         .order('created_at', { ascending: false })
-        .limit(200),
+        .limit(250),
     ])
 
     if (groupsRes.error || !groupsRes.data) {
@@ -97,41 +82,59 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
       })
     }
 
-    const activeGroupIds = new Set<string>()
-
-    if (liveSessionsRes.data) {
-      liveSessionsRes.data.forEach((s: any) => {
-        if (s.group_id) activeGroupIds.add(s.group_id)
-      })
-    }
-
     const now = Date.now()
-    const allLiveMessages = [
-      ...(liveMessagesRes.data || []),
-      ...(liveGroupMessagesRes.data || []),
-    ]
+    const twoHoursMs = 2 * 60 * 60 * 1000
+    const allRecentMsgs: any[] = recentGroupMsgsRes?.data || []
 
-    allLiveMessages.forEach((m: any) => {
-      if (m.group_id && m.meta) {
+    // Track latest system "ended" marker per group so ended group clock-ins ALWAYS clear LIVE
+    const latestEndedByGroup = new Map<string, number>()
+    allRecentMsgs.forEach((m: any) => {
+      if (!m.group_id || m.message_type !== 'system') return
+      const isEndMarker =
+        Boolean(m.meta?.sessionEnded || m.meta?.endedAt) ||
+        String(m.content || '').toLowerCase().includes('ended')
+      if (!isEndMarker) return
+      const ts = new Date(m.created_at).getTime()
+      if (ts > (latestEndedByGroup.get(m.group_id) || 0)) {
+        latestEndedByGroup.set(m.group_id, ts)
+      }
+    })
+
+    const activeGroupIds = new Set<string>()
+    const latestMsgByGroup = new Map<string, any>()
+    const unreadByGroup = new Map<string, number>()
+
+    allRecentMsgs.forEach((m: any) => {
+      if (!m.group_id) return
+      if (!latestMsgByGroup.has(m.group_id)) {
+        latestMsgByGroup.set(m.group_id, m)
+      }
+
+      const createdMs = new Date(m.created_at).getTime()
+
+      // Count unread messages from other group members
+      if (user && m.sender_id && m.sender_id !== user.id && m.message_type !== 'system') {
+        const lastReadMs = getChatLastReadAt(`group:${m.group_id}`)
+        if (lastReadMs > 0 && createdMs > lastReadMs) {
+          unreadByGroup.set(m.group_id, (unreadByGroup.get(m.group_id) || 0) + 1)
+        }
+      }
+
+      // Check genuinely active, un-ended group clockin_invite
+      if (m.message_type === 'clockin_invite' && m.meta && now - createdMs <= twoHoursMs) {
         if (m.meta.endedAt) return
-        const startMs = m.meta.startedAt
+        if ((latestEndedByGroup.get(m.group_id) || 0) >= createdMs) return
+        const startMs = m.meta.scheduledAt
+          ? new Date(m.meta.scheduledAt).getTime()
+          : m.meta.startedAt
           ? new Date(m.meta.startedAt).getTime()
-          : new Date(m.created_at).getTime()
+          : createdMs
         const durationMins = Number(m.meta.durationMins) || 15
         if (now >= startMs && now < startMs + durationMins * 60 * 1000) {
           activeGroupIds.add(m.group_id)
         }
       }
     })
-
-    const latestMsgByGroup = new Map<string, any>()
-    if (recentGroupMsgsRes?.data) {
-      for (const m of recentGroupMsgsRes.data) {
-        if (m.group_id && !latestMsgByGroup.has(m.group_id)) {
-          latestMsgByGroup.set(m.group_id, m)
-        }
-      }
-    }
 
     const formatGroupPreview = (msg: any): string => {
       if (!msg) return 'Fellowship altar ready — invite the group to clock in'
@@ -167,6 +170,7 @@ export async function fetchGroups(forceFresh = false): Promise<GroupItem[]> {
       isLive: activeGroupIds.has(g.id),
       activeTimeToday: '30m',
       lastMessage: formatGroupPreview(latestMsgByGroup.get(g.id)),
+      unreadCount: unreadByGroup.get(g.id) || 0,
     }))
 
     setMemoryCache(cacheKey, result)

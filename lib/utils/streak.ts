@@ -19,8 +19,16 @@ export async function calculateUserStreak(
     .maybeSingle()
 
   const prefs = (profile?.preferences as any) || {}
-  const prayerTarget = prefs.prayerTarget || prefs.targets?.prayer || 15
-  const studyTarget = prefs.studyTarget || prefs.wordTarget || prefs.targets?.study || 15
+  const prayerTarget =
+    Number(prefs.prayerTarget || prefs.targets?.prayer || prefs.targets?.prayer_minutes) || 15
+  const studyTarget =
+    Number(
+      prefs.studyTarget ||
+      prefs.wordTarget ||
+      prefs.targets?.study ||
+      prefs.targets?.study_minutes ||
+      prefs.targets?.word_minutes
+    ) || 15
 
   // 2. Fetch all completed sessions
   const { data: rawSessions } = await supabase
@@ -97,11 +105,10 @@ export async function calculateUserStreak(
     hasCompletedStudySession: todayData?.hasStudyComplete || isTodayLocked,
   }
   const todayTarget = getTargetsForDate(todayKey, prefs, prayerTarget, studyTarget, todayMetrics)
+  // Strict rule: Today only counts toward the streak when BOTH configured prayer and study targets are genuinely met
   const isTodayComplete =
-    isTodayLocked ||
-    (todayData?.hasPrayerComplete && todayData?.hasStudyComplete) ||
-    (todayPrayerMins >= todayTarget.prayerTarget && todayStudyMins >= todayTarget.studyTarget) ||
-    (todayPrayerMins > 0 && todayStudyMins > 0 && (todayData?.prayerSecs || 0) >= (todayTarget.prayerTarget * 60 - 45) && (todayData?.studySecs || 0) >= (todayTarget.studyTarget * 60 - 45))
+    todayPrayerMins >= todayTarget.prayerTarget &&
+    todayStudyMins >= todayTarget.studyTarget
 
   let streak = isTodayComplete ? 1 : 0
 

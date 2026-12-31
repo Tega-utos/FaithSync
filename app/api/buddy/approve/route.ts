@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { dispatchServerNotification } from '@/lib/notifications/pushDispatcher'
 
 export async function POST(req: NextRequest) {
   try {
@@ -66,23 +67,26 @@ export async function POST(req: NextRequest) {
       })
     }
 
-    // 3. Notify requester
+    // 3. Notify requester (in-app + Web Push)
     try {
       const partnerId = updated.user_id === user.id ? updated.buddy_id : updated.user_id
       const { data: approverProf } = await supabase
         .from('profiles')
-        .select('display_name')
+        .select('display_name, username')
         .eq('id', user.id)
-        .single()
+        .maybeSingle()
 
-      const approverName = approverProf?.display_name || 'A Believer'
-      await supabase.from('notifications').insert({
-        user_id: partnerId,
-        sender_id: user.id,
+      const approverName = approverProf?.display_name || approverProf?.username || 'A Believer'
+      await dispatchServerNotification({
+        supabase,
+        senderId: user.id,
+        senderName: approverName,
+        targetUserIds: [partnerId],
         type: 'buddy_accepted',
         title: 'Buddy Request Accepted',
-        text: `**${approverName}** accepted your accountability buddy request!`,
-        route_url: `/buddy-chat/${user.id}`,
+        message: `${approverName} accepted your accountability buddy request!`,
+        url: `/buddy-chat/${user.id}`,
+        icon: 'user_plus',
       })
     } catch {}
 

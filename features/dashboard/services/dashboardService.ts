@@ -2,6 +2,7 @@ import { createClient } from '@/lib/supabase/client'
 import { getLocalDateKey, getStartOfLocalDay } from '@/lib/utils/date'
 import { getMemoryCache, setMemoryCache } from '@/lib/cache/clientCache'
 import { getTargetsForDate } from '@/lib/utils/targetHistory'
+import { calculateUserStreak } from '@/lib/utils/streak'
 
 export interface DashboardData {
   firstName: string
@@ -180,43 +181,8 @@ export async function fetchDashboardData(forceFresh = false): Promise<DashboardD
     prayerMinutes >= todayTarget.prayerTarget &&
     studyMinutes >= todayTarget.studyTarget
 
-  let streakDays = isTodayComplete ? 1 : 0
-
-  // The Break Rule: Walk backwards consecutive calendar days starting from yesterday using each day's historical target
-  const checkDate = new Date()
-  let dayOffset = 1
-  while (true) {
-    const prevDate = new Date(checkDate)
-    prevDate.setDate(prevDate.getDate() - dayOffset)
-    const prevKey = getLocalDateKey(prevDate)
-    const dayData = dailyMinutesMap[prevKey]
-
-    if (!dayData) {
-      // Missing day breaks consecutive streak
-      break
-    }
-
-    const prevPrayerMins = Math.floor(dayData.prayerSecs / 60)
-    const prevStudyMins = Math.floor(dayData.studySecs / 60)
-    const dayMetrics = {
-      prayerMins: prevPrayerMins,
-      studyMins: prevStudyMins,
-      recordedPrayerTarget: dayData.prayerTargetSecs ? Math.round(dayData.prayerTargetSecs / 60) : undefined,
-      recordedStudyTarget: dayData.studyTargetSecs ? Math.round(dayData.studyTargetSecs / 60) : undefined,
-      hasCompletedPrayerSession: dayData.hasPrayerComplete,
-      hasCompletedStudySession: dayData.hasStudyComplete,
-    }
-    const dayHistoricalTarget = getTargetsForDate(prevKey, prefs, prayerTarget, studyTarget, dayMetrics)
-
-    // The Dual Requirement: Both targets for THAT historical day must be met
-    if (prevPrayerMins >= dayHistoricalTarget.prayerTarget && prevStudyMins >= dayHistoricalTarget.studyTarget) {
-      streakDays += 1
-      dayOffset += 1
-    } else {
-      // Failing either target breaks the streak
-      break
-    }
-  }
+  // Single source of truth for consecutive daily streak across Dashboard, Header, Sidebar, Profile & Milestones
+  const streakDays = await calculateUserStreak(user.id, supabase)
 
   // 4. Week Consistency (Mon - Sun) derived in-memory from user sessions
   const weekSessions = allUserSessions.filter((s: any) => {

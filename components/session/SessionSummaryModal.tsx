@@ -105,10 +105,7 @@ export function SessionSummaryModal({
           setTodayStudyMins(sMins)
           setPrayerTarget(pTarget)
           setStudyTarget(sTarget)
-          setIsDevotionComplete(Boolean(
-            dashData.isDevotionComplete ||
-            (pMins >= pTarget && sMins >= sTarget)
-          ))
+          setIsDevotionComplete(Boolean(pMins >= pTarget && sMins >= sTarget))
         }
 
         const { data: buddyRows } = await supabase
@@ -383,6 +380,28 @@ export function SessionSummaryModal({
               .eq('id', user.id)
           }
         } catch (_) {}
+      }
+
+      // Notify accepted permanent buddies that you completed a personal clock-in (respects each buddy's toggle!)
+      if (sessionData.secondsElapsed >= 60) {
+        try {
+          const { data: { session: authSession } } = await supabase.auth.getSession()
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+          if (authSession?.access_token) headers['Authorization'] = `Bearer ${authSession.access_token}`
+          const discLabel = sessionData.discipline === 'prayer' ? 'Prayer' : 'Scripture Study'
+          const minsLogged = Math.max(1, Math.floor(sessionData.secondsElapsed / 60))
+          fetch('/api/notifications/push', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              notifyPermanentBuddies: true,
+              type: 'buddy_clockin_completed',
+              title: 'Buddy Completed Devotion',
+              message: `🎉 Completed ${minsLogged}m of personal ${discLabel}${isBothComplete ? ' & hit daily targets! 🔥' : '!'}`,
+              url: `/buddy-chat/${user.id}`,
+            }),
+          }).catch(() => {})
+        } catch {}
       }
 
       // Clear memory cache and revalidate SWR hooks so all views immediately reflect fresh devotion minutes

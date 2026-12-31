@@ -1,7 +1,8 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { getAuthenticatedUser } from '@/lib/buddies/chatServer'
 
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
   try {
     const body = await req.json()
     const { groupId, action, targetUserId, newGuidelines, newName, newChurch, newCategory, messageId } = body
@@ -11,9 +12,7 @@ export async function POST(req: Request) {
     }
 
     const supabase = await createClient()
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
+    const user = await getAuthenticatedUser(req, supabase)
 
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -61,9 +60,13 @@ export async function POST(req: Request) {
       if (newChurch?.trim()) updatePayload.church = newChurch.trim()
       if (newCategory?.trim()) updatePayload.category = newCategory.trim()
 
-      await (supabase.from('groups') as any)
+      const { error: updateErr } = await (supabase.from('groups') as any)
         .update(updatePayload)
         .eq('id', groupId)
+
+      if (updateErr) {
+        return NextResponse.json({ error: updateErr.message || 'Failed to update group details' }, { status: 500 })
+      }
 
       return NextResponse.json({ success: true, message: 'Group details updated successfully' })
     }
@@ -73,10 +76,14 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: 'Invalid target user for removal' }, { status: 400 })
       }
 
-      await (supabase.from('group_members') as any)
+      const { error: removeErr } = await (supabase.from('group_members') as any)
         .delete()
         .eq('group_id', groupId)
         .eq('user_id', targetUserId)
+
+      if (removeErr) {
+        return NextResponse.json({ error: removeErr.message || 'Failed to remove member' }, { status: 500 })
+      }
 
       return NextResponse.json({ success: true, message: 'Member removed from group' })
     }
