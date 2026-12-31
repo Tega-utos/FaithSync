@@ -205,105 +205,158 @@ export function YouTubeMusicPlayer({
   const currentTrack = activeTrack || savedTracks[0] || GOSPEL_PRESETS[0]
 
   return (
-    <div
-      className={`fixed z-50 left-3 right-3 sm:left-auto sm:right-5 sm:w-full max-w-sm rounded-3xl border shadow-[0_20px_50px_rgba(0,0,0,0.35)] flex flex-col max-h-[82dvh] overflow-hidden transition-all animate-in fade-in duration-200 ${
-        showAddForm ? 'top-16 md:top-auto md:bottom-5' : 'bottom-20 md:bottom-5'
-      } ${
-        darkOverlay
-          ? 'bg-[#181512] border-[#FBBF24]/35 text-white'
-          : 'bg-surface border-border text-text-primary'
-      }`}
-    >
-      {/* Top Bar */}
+    <>
+      {/* Tap outside when expanded to collapse into background pill (keeps music playing!) */}
+      {!isCollapsed && (
+        <div
+          onClick={() => {
+            setShowAddForm(false)
+            setIsCollapsed(true)
+          }}
+          className="fixed inset-0 z-40 bg-black/25 backdrop-blur-[1px] transition-opacity"
+          aria-hidden="true"
+        />
+      )}
+
       <div
-        className={`px-3.5 py-2.5 flex items-center justify-between gap-2 border-b shrink-0 ${
-          darkOverlay ? 'border-white/10' : 'border-border'
+        className={`fixed z-50 transition-all duration-200 border shadow-[0_20px_50px_rgba(0,0,0,0.35)] overflow-hidden ${
+          isCollapsed
+            ? 'bottom-20 md:bottom-5 right-3 sm:right-5 w-auto max-w-[260px] rounded-full'
+            : `left-3 right-3 sm:left-auto sm:right-5 sm:w-full max-w-sm rounded-3xl flex flex-col max-h-[82dvh] ${
+                showAddForm ? 'top-16 md:top-auto md:bottom-5' : 'bottom-20 md:bottom-5'
+              }`
+        } ${
+          darkOverlay
+            ? 'bg-[#181512] border-[#FBBF24]/45 text-white'
+            : 'bg-surface border-border text-text-primary'
         }`}
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 rounded-xl bg-[#FBBF24]/20 text-[#FBBF24] flex items-center justify-center shrink-0">
-            <MusicNotes size={15} weight="fill" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-xs font-black truncate leading-tight">{currentTrack.label}</p>
-            <p
-              className={`text-[10px] font-semibold uppercase tracking-wider ${
-                darkOverlay ? 'text-white/55' : 'text-text-muted'
-              }`}
+        {/* Top Bar — compact floating pill when collapsed, full header when expanded */}
+        {isCollapsed ? (
+          <div className="pl-2.5 pr-1.5 py-1.5 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setIsCollapsed(false)}
+              className="flex items-center gap-2 min-w-0 cursor-pointer"
+              title="Expand YouTube Music player"
             >
-              YouTube Music{isCollapsed ? ' • Playing' : ''}
-            </p>
+              <span className="w-7 h-7 rounded-full bg-[#FBBF24] text-[#1A1610] flex items-center justify-center shrink-0 animate-pulse">
+                <MusicNotes size={14} weight="fill" />
+              </span>
+              <span className="text-xs font-black truncate max-w-[125px]">
+                {currentTrack.label}
+              </span>
+              <CaretUp size={13} weight="bold" className="text-[#FBBF24] shrink-0" />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className={`p-1.5 rounded-full cursor-pointer transition-colors shrink-0 ${
+                darkOverlay
+                  ? 'hover:bg-white/10 text-white/70'
+                  : 'hover:bg-subtle text-text-secondary'
+              }`}
+              title="Stop & close music"
+            >
+              <X size={13} weight="bold" />
+            </button>
           </div>
-        </div>
-
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setIsCollapsed(false)
-              setShowAddForm((prev) => !prev)
-            }}
-            className={`px-2 py-1 rounded-lg text-[10px] font-extrabold flex items-center gap-1 cursor-pointer transition-colors ${
-              darkOverlay
-                ? 'bg-white/10 hover:bg-white/15 text-[#FBBF24]'
-                : 'bg-card border border-border hover:border-[#FBBF24] text-text-primary'
+        ) : (
+          <div
+            className={`px-3.5 py-2.5 flex items-center justify-between gap-2 border-b shrink-0 ${
+              darkOverlay ? 'border-white/10' : 'border-border'
             }`}
-            title="Paste your own YouTube Music link"
           >
-            <Plus size={11} weight="bold" />
-            <span>Link</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowAddForm(false)
+                setIsCollapsed(true)
+              }}
+              className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+              title="Minimize to background"
+            >
+              <div className="w-7 h-7 rounded-xl bg-[#FBBF24]/20 text-[#FBBF24] flex items-center justify-center shrink-0">
+                <MusicNotes size={15} weight="fill" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-black truncate leading-tight">{currentTrack.label}</p>
+                <p
+                  className={`text-[10px] font-semibold uppercase tracking-wider ${
+                    darkOverlay ? 'text-white/55' : 'text-text-muted'
+                  }`}
+                >
+                  YouTube Music
+                </p>
+              </div>
+            </button>
 
-          <a
-            href={currentTrack.originalUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
-              darkOverlay
-                ? 'hover:bg-white/10 text-white/75'
-                : 'hover:bg-subtle text-text-secondary'
-            }`}
-            title="Open in YouTube Music app"
-          >
-            <ArrowSquareOut size={15} weight="bold" />
-          </a>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowAddForm((prev) => !prev)}
+                className={`px-2 py-1 rounded-lg text-[10px] font-extrabold flex items-center gap-1 cursor-pointer transition-colors ${
+                  darkOverlay
+                    ? 'bg-white/10 hover:bg-white/15 text-[#FBBF24]'
+                    : 'bg-card border border-border hover:border-[#FBBF24] text-text-primary'
+                }`}
+                title="Paste your own YouTube Music link"
+              >
+                <Plus size={11} weight="bold" />
+                <span>Link</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setIsCollapsed((prev) => !prev)}
-            className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
-              darkOverlay
-                ? 'hover:bg-white/10 text-white/75'
-                : 'hover:bg-subtle text-text-secondary'
-            }`}
-            title={isCollapsed ? 'Expand player' : 'Minimize (keeps sound playing)'}
-          >
-            {isCollapsed ? <CaretUp size={15} weight="bold" /> : <CaretDown size={15} weight="bold" />}
-          </button>
+              <a
+                href={currentTrack.originalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
+                  darkOverlay
+                    ? 'hover:bg-white/10 text-white/75'
+                    : 'hover:bg-subtle text-text-secondary'
+                }`}
+                title="Open in YouTube Music app"
+              >
+                <ArrowSquareOut size={15} weight="bold" />
+              </a>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
-              darkOverlay
-                ? 'hover:bg-white/10 text-white/75'
-                : 'hover:bg-subtle text-text-secondary'
-            }`}
-            title="Close music player"
-          >
-            <X size={15} weight="bold" />
-          </button>
-        </div>
-      </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddForm(false)
+                  setIsCollapsed(true)
+                }}
+                className="px-2 py-1 rounded-lg bg-[#FBBF24]/15 hover:bg-[#FBBF24]/25 text-[#B38F24] dark:text-[#FBBF24] text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer transition-colors"
+                title="Collapse to background (keeps music playing)"
+              >
+                <CaretDown size={12} weight="bold" />
+                <span>Hide</span>
+              </button>
 
-      {/* Collapsible Body — iframe stays mounted when collapsed so sound NEVER stops */}
-      <div
-        className={
-          isCollapsed
-            ? 'h-0 overflow-hidden opacity-0 pointer-events-none'
-            : 'p-3 space-y-3 overflow-y-auto overscroll-contain'
-        }
-      >
+              <button
+                type="button"
+                onClick={onClose}
+                className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
+                  darkOverlay
+                    ? 'hover:bg-white/10 text-white/75'
+                    : 'hover:bg-subtle text-text-secondary'
+                }`}
+                title="Stop & close music"
+              >
+                <X size={15} weight="bold" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Collapsible Body — iframe stays mounted at 1px off-screen when collapsed so sound NEVER stops on mobile or desktop */}
+        <div
+          className={
+            isCollapsed
+              ? 'fixed -bottom-10 -right-10 w-px h-px overflow-hidden opacity-0 pointer-events-none'
+              : 'p-3 space-y-3 overflow-y-auto overscroll-contain'
+          }
+        >
         {/* Paste Custom YouTube Music Link Form */}
         {showAddForm && (
           <form
@@ -454,6 +507,7 @@ export function YouTubeMusicPlayer({
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </>
   )
 }
