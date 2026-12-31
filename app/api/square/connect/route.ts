@@ -69,7 +69,7 @@ export async function GET(req: NextRequest) {
     if (senderIds.length > 0) {
       const { data: senderProfiles } = await (supabase
         .from('profiles') as any)
-        .select('id, display_name, full_name, username, avatar_url, church, email')
+        .select('id, display_name, username, avatar_url, church')
         .in('id', senderIds)
 
       ;(senderProfiles || []).forEach((p: any) => {
@@ -109,7 +109,7 @@ export async function GET(req: NextRequest) {
     if (activePartnerIds.length > 0) {
       const { data: partnerProfiles } = await (supabase
         .from('profiles') as any)
-        .select('id, display_name, full_name, username, avatar_url, church, email')
+        .select('id, display_name, username, avatar_url, church')
         .in('id', activePartnerIds)
 
       ;(partnerProfiles || []).forEach((p: any) => {
@@ -356,6 +356,40 @@ export async function POST(req: NextRequest) {
       await (supabase.from('buddies') as any).delete().eq('id', connectionId)
 
       return NextResponse.json({ success: true, message: 'Request declined' })
+    }
+
+    // 3b. CONCLUDE: Conclude a 3-Day Intercession window and notify partner
+    if (action === 'conclude') {
+      if (!connectionId) {
+        return NextResponse.json({ error: 'connectionId is required' }, { status: 400 })
+      }
+
+      const { data: existingConn } = await (supabase.from('buddies') as any)
+        .select('id, user_id, buddy_id')
+        .eq('id', connectionId)
+        .maybeSingle()
+
+      await (supabase.from('buddies') as any).delete().eq('id', connectionId)
+
+      if (existingConn) {
+        const partnerId = existingConn.user_id === user.id ? existingConn.buddy_id : existingConn.user_id
+        if (partnerId) {
+          const myName = await resolveSenderDisplayName(supabase, user)
+          await dispatchServerNotification({
+            supabase,
+            senderId: user.id,
+            senderName: myName,
+            targetUserIds: [partnerId],
+            type: 'intercession_completed',
+            title: '3-Day Intercession Concluded',
+            message: `✨ Your 3-day prayer focus with ${myName} has concluded. Thank you for standing in the gap!`,
+            url: '/square',
+            icon: 'sparkle',
+          })
+        }
+      }
+
+      return NextResponse.json({ success: true, message: '3-Day Intercession concluded.' })
     }
 
     // 4. UPGRADE: Promote Square Connection to Permanent Accountability Buddy

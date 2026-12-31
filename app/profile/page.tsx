@@ -1800,7 +1800,11 @@ export default function ProfilePage() {
                       type="button"
                       role="switch"
                       aria-checked={notifSquareComments}
-                      onClick={() => setNotifSquareComments(!notifSquareComments)}
+                      onClick={() => {
+                        const next = !notifSquareComments
+                        setNotifSquareComments(next)
+                        persistNotifToggle('notifSquareComments', next)
+                      }}
                       className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors duration-200 ease-in-out cursor-pointer shrink-0 ${
                         notifSquareComments ? 'bg-[#0E0E0E] dark:bg-[#234537]' : 'bg-[#E5E7EB] dark:bg-neutral-800'
                       }`}
@@ -1823,7 +1827,11 @@ export default function ProfilePage() {
                       type="button"
                       role="switch"
                       aria-checked={notifIntercessions}
-                      onClick={() => setNotifIntercessions(!notifIntercessions)}
+                      onClick={() => {
+                        const next = !notifIntercessions
+                        setNotifIntercessions(next)
+                        persistNotifToggle('notifIntercessions', next)
+                      }}
                       className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors duration-200 ease-in-out cursor-pointer shrink-0 ${
                         notifIntercessions ? 'bg-[#0E0E0E] dark:bg-[#234537]' : 'bg-[#E5E7EB] dark:bg-neutral-800'
                       }`}

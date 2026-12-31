@@ -70,6 +70,7 @@ export async function POST(req: NextRequest) {
       targetUserId,
       targetUserIds,
       groupId,
+      postId,
       notifyPermanentBuddies,
       type,
       title,
@@ -106,11 +107,23 @@ export async function POST(req: NextRequest) {
       ? [targetUserId]
       : []
 
-    if (targets.length === 0 && !groupId && !notifyPermanentBuddies) {
+    if (targets.length === 0 && !groupId && !notifyPermanentBuddies && !postId) {
       return NextResponse.json(
-        { error: 'targetUserIds, groupId, or notifyPermanentBuddies required' },
+        { error: 'targetUserIds, groupId, postId, or notifyPermanentBuddies required' },
         { status: 400 }
       )
+    }
+
+    // Resolve post author server-side (supports commenting on anonymous Square posts without exposing author ID to client)
+    if (postId && targets.length === 0) {
+      const { data: postRow } = await (supabase.from('square_posts') as any)
+        .select('user_id')
+        .eq('id', postId)
+        .maybeSingle()
+
+      if (postRow?.user_id && postRow.user_id !== user.id) {
+        targets.push(postRow.user_id)
+      }
     }
 
     const senderName = await resolveSenderDisplayName(supabase, user)

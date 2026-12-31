@@ -301,16 +301,22 @@ export function SquareCommentDrawer({
           prev.map((c) => (c.id === tempId ? { ...c, id: inserted.id } : c))
         )
 
-        // Dispatch in-app notification and web push to post author (if not self-comment)
-        if (post.user_id && post.user_id !== currentUser.id) {
+        // Dispatch in-app notification and web push to post author (server resolves author even on anonymous posts!)
+        if (post.user_id !== currentUser.id) {
           try {
+            const { data: { session: authSession } } = await supabase.auth.getSession()
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+            if (authSession?.access_token) {
+              headers['Authorization'] = `Bearer ${authSession.access_token}`
+            }
             const snippet = text.length > 60 ? `${text.slice(0, 57)}...` : text
             const authorLabel = isAnonymous ? 'A believer' : myName
             fetch('/api/notifications/push', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers,
               body: JSON.stringify({
-                targetUserId: post.user_id,
+                targetUserId: post.user_id || undefined,
+                postId: post.id,
                 type: 'square_comment',
                 title: 'Reflection Encouragement',
                 message: `${authorLabel} encouraged your reflection: "${snippet}"`,

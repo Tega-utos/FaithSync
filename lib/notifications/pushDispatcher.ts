@@ -158,6 +158,7 @@ function getPreferenceKeyForNotificationType(type: string): string | null {
     case 'intercession_completed':
     case 'square_connect_request':
     case 'square_connect_accepted':
+    case 'buddy_upgraded':
       return 'notifIntercessions'
     case 'streak_at_risk':
     case 'streak_milestone':
