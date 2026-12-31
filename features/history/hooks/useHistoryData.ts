@@ -235,7 +235,8 @@ export async function fetchHistoryData(
     } else if (isToday) {
       status = 'In Progress'
     } else {
-      status = totalMinutes > 0 ? 'In Progress' : 'Missed'
+      // Past day where daily Prayer & Study targets were not both met -> Missed (breaks streak)
+      status = 'Missed'
     }
 
     summaries.push({
