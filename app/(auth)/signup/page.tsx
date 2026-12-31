@@ -1,8 +1,8 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useState, useEffect, Suspense } from 'react'
 import Link from 'next/link'
-import { useRouter } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import {
   User,
   Envelope,
@@ -19,11 +19,17 @@ import { AuthCard } from '@/components/auth/AuthCard'
 import { AuthInput } from '@/components/auth/AuthInput'
 import { getAuthErrorMessage } from '@/lib/authErrors'
 
-export default function SignupPage() {
+function SignupForm() {
   const router = useRouter()
+  const searchParams = useSearchParams()
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+
+  useEffect(() => {
+    const prefillEmail = searchParams.get('email')
+    if (prefillEmail) setEmail(prefillEmail)
+  }, [searchParams])
   const [loading, setLoading] = useState(false)
   const [googleLoading, setGoogleLoading] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
@@ -72,16 +78,50 @@ export default function SignupPage() {
 
       if (error) throw error
 
-      // Detect duplicate email if identities array is empty
+      // Detect duplicate email if identities array is empty -> try seamless sign-in first!
       if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-        setErrorMessage('An account with this email is already registered. Please sign in instead.')
+        try {
+          const { data: existingSignIn } = await supabase.auth.signInWithPassword({
+            email: trimmedEmail,
+            password,
+          })
+          if (existingSignIn?.session) {
+            const { data: prof } = await supabase
+              .from('profiles')
+              .select('id, preferences')
+              .eq('id', existingSignIn.session.user.id)
+              .maybeSingle()
+            const doneOnboarding =
+              Boolean((prof?.preferences as any)?.onboarding_completed) ||
+              Boolean((prof?.preferences as any)?.targets?.prayer || (prof?.preferences as any)?.targets?.study)
+            window.location.replace(doneOnboarding ? '/home' : '/onboarding')
+            return
+          }
+        } catch {}
+
+        setErrorMessage('An account with this email already exists. Sign in with your password or continue with Google below.')
         setLoading(false)
         return
       }
 
-      if (data.session) {
-        // Immediate session created: proceed directly to onboarding
+      const provisionAndRedirect = async (signedInUser: any) => {
+        try {
+          const generatedCode = signedInUser.id.replace(/-/g, '').slice(0, 6).toUpperCase()
+          await supabase.from('profiles').upsert(
+            {
+              id: signedInUser.id,
+              display_name: fullName.trim() || signedInUser.user_metadata?.full_name || 'Believer',
+              buddy_code: generatedCode,
+              church: 'Local Assembly',
+            },
+            { onConflict: 'id' }
+          )
+        } catch {}
         window.location.replace('/onboarding')
+      }
+
+      if (data.session) {
+        await provisionAndRedirect(data.session.user)
         return
       }
 
@@ -92,7 +132,7 @@ export default function SignupPage() {
           password,
         })
         if (signInData?.session) {
-          window.location.replace('/onboarding')
+          await provisionAndRedirect(signInData.session.user)
           return
         }
       } catch {}
@@ -244,7 +284,10 @@ export default function SignupPage() {
                 maxLength={6}
                 value={otpCode}
                 autoFocus
-                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                onChange={(e) => {
+                  const next = e.target.value.replace(/\D/g, '').slice(0, 6)
+                  setOtpCode(next)
+                }}
                 placeholder="••••••"
                 className="w-full text-center tracking-[0.35em] font-mono font-medium text-xl py-3 px-4 rounded-2xl bg-surface/70 dark:bg-neutral-900/70 border border-border/80 dark:border-white/15 focus:border-border focus:ring-2 focus:ring-black/5 dark:focus:ring-white/10 outline-none text-text-primary transition-all"
               />
@@ -265,11 +308,11 @@ export default function SignupPage() {
             <button
               type="submit"
               disabled={verifyingOtp || otpCode.trim().length < 6}
-              className="w-full py-3.5 px-6 rounded-2xl bg-[#FBBF24] text-text-primary font-black text-sm shadow-[0_4px_20px_rgba(251,191,36,0.25)] hover:bg-[#f5b318] active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              className="w-full py-3.5 px-6 rounded-2xl bg-[#FBBF24] text-[#1A1610] font-black text-sm shadow-[0_4px_20px_rgba(251,191,36,0.25)] hover:bg-[#f5b318] active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
             >
               {verifyingOtp ? (
                 <>
-                  <CircleNotch size={16} className="animate-spin text-text-primary" />
+                  <CircleNotch size={16} className="animate-spin text-[#1A1610]" />
                   <span>Verifying Code...</span>
                 </>
               ) : (
@@ -332,10 +375,13 @@ export default function SignupPage() {
           <WarningCircle size={18} className="shrink-0 text-rose-500" />
           <div className="flex-1">
             <span>{errorMessage}</span>
-            {errorMessage.includes('already registered') && (
+            {(errorMessage.includes('already exists') || errorMessage.includes('already registered')) && (
               <div className="pt-1">
-                <Link href="/login" className="underline font-black text-rose-800 dark:text-rose-400">
-                  Click here to Sign In →
+                <Link
+                  href={email.trim() ? `/login?email=${encodeURIComponent(email.trim())}` : '/login'}
+                  className="underline font-black text-rose-800 dark:text-rose-400"
+                >
+                  Sign In instead →
                 </Link>
               </div>
             )}
@@ -403,11 +449,11 @@ export default function SignupPage() {
         <button
           type="submit"
           disabled={loading || googleLoading}
-          className="w-full py-4 px-6 rounded-2xl bg-[#FBBF24] text-text-primary font-black text-sm shadow-[0_4px_20px_rgba(251,191,36,0.25)] hover:bg-[#f5b318] active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 mt-1"
+          className="w-full py-4 px-6 rounded-2xl bg-[#FBBF24] text-[#1A1610] font-black text-sm shadow-[0_4px_20px_rgba(251,191,36,0.25)] hover:bg-[#f5b318] active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 mt-1"
         >
           {loading ? (
             <>
-              <CircleNotch size={18} className="animate-spin text-text-primary" />
+              <CircleNotch size={18} className="animate-spin text-[#1A1610]" />
               <span>Creating Account...</span>
             </>
           ) : (
@@ -456,18 +502,37 @@ export default function SignupPage() {
         <span>{googleLoading ? 'Connecting...' : 'Sign up with Google'}</span>
       </button>
 
-      {/* Switch to Login */}
-      <div className="text-center pt-1 pb-1">
+      {/* Switch to Login + Legal Links */}
+      <div className="text-center pt-1 pb-1 space-y-2">
         <p className="text-xs text-text-secondary font-medium">
           Already have an account?{' '}
           <Link
-            href="/login"
+            href={email.trim() ? `/login?email=${encodeURIComponent(email.trim())}` : '/login'}
             className="font-bold text-text-primary hover:underline"
           >
             Sign in
           </Link>
         </p>
+        <p className="text-[11px] text-text-muted">
+          <Link href="/privacy" className="hover:underline">Privacy Policy</Link>
+          {' · '}
+          <Link href="/terms" className="hover:underline">Terms &amp; Conditions</Link>
+        </p>
       </div>
     </AuthCard>
+  )
+}
+
+export default function SignupPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen flex items-center justify-center bg-surface">
+          <CircleNotch size={28} className="animate-spin text-[#FBBF24]" />
+        </div>
+      }
+    >
+      <SignupForm />
+    </Suspense>
   )
 }

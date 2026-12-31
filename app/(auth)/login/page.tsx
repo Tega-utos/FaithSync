@@ -19,11 +19,17 @@ function LoginForm() {
   const [googleLoading, setGoogleLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [infoMessage, setInfoMessage] = useState<string | null>(null)
+  const [needsConfirmation, setNeedsConfirmation] = useState(false)
+  const [resendingConfirm, setResendingConfirm] = useState(false)
 
-  // Capture errors or status passed via URL (e.g. from callback or password reset)
+  // Capture errors, prefilled email, or status passed via URL
   useEffect(() => {
     const urlError = searchParams.get('error')
     const urlMessage = searchParams.get('message')
+    const prefillEmail = searchParams.get('email')
+    if (prefillEmail) {
+      setEmail(prefillEmail)
+    }
     if (urlError) {
       setError(decodeURIComponent(urlError))
     }
@@ -31,6 +37,28 @@ function LoginForm() {
       setInfoMessage(decodeURIComponent(urlMessage))
     }
   }, [searchParams])
+
+  const handleResendConfirmation = async () => {
+    if (!email.trim()) return
+    setResendingConfirm(true)
+    try {
+      const supabase = createClient()
+      const origin = typeof window !== 'undefined' ? window.location.origin : ''
+      const { error: resendErr } = await supabase.auth.resend({
+        type: 'signup',
+        email: email.trim().toLowerCase(),
+        options: { emailRedirectTo: `${origin}/auth/callback?next=/onboarding` },
+      })
+      if (resendErr) throw resendErr
+      setInfoMessage('Confirmation email resent! Check your inbox & spam folder.')
+      setError(null)
+      setNeedsConfirmation(false)
+    } catch (err: any) {
+      setError(getAuthErrorMessage(err))
+    } finally {
+      setResendingConfirm(false)
+    }
+  }
 
   // Email & Password Sign In
   const handleEmailLogin = async (e: React.FormEvent) => {
@@ -77,7 +105,12 @@ function LoginForm() {
         setError('Unable to initialize session. Please check your credentials.')
       }
     } catch (err: any) {
-      setError(getAuthErrorMessage(err))
+      const msg = getAuthErrorMessage(err)
+      setError(msg)
+      setNeedsConfirmation(
+        String(err?.message || '').toLowerCase().includes('email not confirmed') ||
+          msg.toLowerCase().includes('confirm')
+      )
       setLoading(false)
     }
   }
@@ -125,9 +158,23 @@ function LoginForm() {
 
       {/* Error Alert */}
       {error && (
-        <div className="p-3 rounded-2xl bg-rose-50 dark:bg-red-950/30 border border-rose-200 text-rose-700 dark:text-rose-400 text-xs font-bold flex items-center gap-2 animate-in fade-in">
-          <WarningCircle size={16} className="shrink-0 text-rose-500" />
-          <span>{error}</span>
+        <div className="p-3 rounded-2xl bg-rose-50 dark:bg-red-950/30 border border-rose-200 text-rose-700 dark:text-rose-400 text-xs font-bold flex items-start gap-2 animate-in fade-in">
+          <WarningCircle size={16} className="shrink-0 text-rose-500 mt-0.5" />
+          <div className="flex-1 space-y-1.5">
+            <span>{error}</span>
+            {needsConfirmation && (
+              <div>
+                <button
+                  type="button"
+                  onClick={handleResendConfirmation}
+                  disabled={resendingConfirm}
+                  className="underline font-black text-rose-800 dark:text-rose-300 cursor-pointer disabled:opacity-60"
+                >
+                  {resendingConfirm ? 'Resending...' : 'Resend confirmation email →'}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -171,11 +218,11 @@ function LoginForm() {
         <button
           type="submit"
           disabled={loading || googleLoading}
-          className="w-full py-4 px-6 rounded-2xl bg-[#FBBF24] text-text-primary font-black text-sm shadow-[0_4px_20px_rgba(251,191,36,0.25)] hover:bg-[#f5b318] active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 mt-1"
+          className="w-full py-4 px-6 rounded-2xl bg-[#FBBF24] text-[#1A1610] font-black text-sm shadow-[0_4px_20px_rgba(251,191,36,0.25)] hover:bg-[#f5b318] active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 mt-1"
         >
           {loading ? (
             <>
-              <CircleNotch size={18} className="animate-spin text-text-primary" />
+              <CircleNotch size={18} className="animate-spin text-[#1A1610]" />
               <span>Signing In...</span>
             </>
           ) : (
@@ -229,7 +276,7 @@ function LoginForm() {
         <p className="text-xs text-text-secondary font-medium">
           Don&apos;t have an account?{' '}
           <Link
-            href="/signup"
+            href={email.trim() ? `/signup?email=${encodeURIComponent(email.trim())}` : '/signup'}
             className="font-bold text-text-primary hover:underline"
           >
             Create one
